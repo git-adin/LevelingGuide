@@ -16,6 +16,11 @@ Use **Next** when you finish a stop and **Back** to review the preceding one. **
 
 **Forever content is preferred by default.** Follow the Riverglades route from Rog'mar on Horde or Farholde Keep on Alliance. Krol'dok Stronghold is a group detour you can defer. Both factions visit Mount Hyjal in the final leveling stretch. Outdoor steps also show nearby-level Forever quests recorded for the step's zone. Complete an earlier quest to reveal linked follow-ups. A listed quest can still require an in-game condition the database does not record.
 
+For Rot and Regret, the Vial of Earth Song Water comes from the Earth Song
+Splash below the stone bridge near Rotgrip in Maraudon. The guide uses
+Woodwyrd's coordinates for his objective and turn-in.
+[AllTheThings Forever Maraudon data](https://github.com/DFortun81/AllTheThings/blob/fa731a8420effbdda349ccf3471b23710b409723/.contrib/.db/forever/dungeons%20%26%20raids/maraudon.lua)
+
 Use `/levelingguide forever off` to return to the previous itinerary and hide the extra quest suggestions on this character. Use `/levelingguide forever on` to restore the preference.
 
 The route is a curated itinerary. Level targets are estimates and actual progress depends on completed quests, kills, and time spent grouping. Quest checklists highlight selected quests. Game quest names and identifiers belong to Blizzard Entertainment.
