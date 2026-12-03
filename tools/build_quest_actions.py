@@ -233,6 +233,10 @@ def main():
         if key not in reachable:
             attrs = [attr for attr in attrs if attr.startswith(
                 ("objective=", "objectivePoints=", "objectiveOverride=", "coverage=", "finish=", "target="))]
+        if key == 93404:
+            # Rot and Regret's Woodwyrd point belongs to objective 2.
+            # The water is in Maraudon, so keep only objective-indexed points.
+            attrs = [attr for attr in attrs if not attr.startswith(("objective=", "coverage="))]
         if key in (3783, 93406):
             attrs.append("radius=275")
         if key == 93952:

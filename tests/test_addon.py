@@ -175,6 +175,27 @@ class AddonTests(unittest.TestCase):
         self.assertEqual((before_farm, after_farm, patrol_ready, patrol_done),
                          ("", "94483", "", "94672,94680"))
 
+    def test_rot_and_regret_does_not_route_the_water_objective_to_woodwyrd(self):
+        lua, ns = new_addon(use_actual_route=True, level=49)
+        lua.globals().guide = ns
+        water, woodwyrd, turnin = lua.execute("""
+            local row = {id=93404, title="Rot and Regret", status="objective", objectives={
+                {text="Vial of Earth Song Water"},
+                {text="Woodwyrd extinguished"},
+            }}
+            local function actions()
+                return guide.collectQuestActions({}, function() return row.status end, 49, {row})
+            end
+            local byIndex = {}
+            for _, action in ipairs(actions()) do byIndex[action.objectiveIndex] = action end
+            row.status = "turnin"
+            return byIndex[1], byIndex[2], actions()[1]
+        """)
+        self.assertIsNone(water.point)
+        self.assertEqual(woodwyrd.point[1], 2652)
+        self.assertEqual(turnin.npc, "Woodwyrd")
+        self.assertEqual(turnin.point[1], 2652)
+
     def test_it_takes_guts_routes_mushrooms_and_turnin_but_not_entrails(self):
         lua, ns = new_addon(use_actual_route=True, level=41)
         lua.globals().guide = ns
