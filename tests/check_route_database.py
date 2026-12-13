@@ -38,8 +38,9 @@ def main():
     factions = {1:"Alliance", 2:"Horde", 3:"Alliance", 4:"Alliance", 5:"Horde",
                 6:"Horde", 7:"Alliance", 8:"Horde", 95:"Alliance", 96:"Horde"}
     for race, faction in factions.items():
-        steps = guide.routeFor(race, faction)
-        for step in steps.values():
+        steps = list(guide.routeFor(race, faction).values())
+        steps.extend(step for step in guide.routeFor(race, faction, True, "b").values() if step.regionalMap)
+        for step in steps:
             for quest in (step.quests or {}).values():
                 forever = (database.qfQuests[quest.id] or "").split("|")
                 classic = (database.qcQuests[quest.id] or "").split("|")

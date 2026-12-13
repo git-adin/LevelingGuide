@@ -56,3 +56,21 @@ Choose **Resume from my quests** under **LG**, or type `/levelingguide resume`, 
 ### Outdoor quest loops
 
 The planner checks the full quest log, confirmed pickups, and available map evidence. It uses walking cost to add eligible stops along the way and keeps the resulting order while you move. **Preview** shows the planned sequence and any accepted quests whose locations are still unknown. Availability depends on what the client and bundled quest data can verify.
+
+### A/B test build
+
+Open **LG** on the minimap or type `/levelingguide settings` to choose a mode. The selection is saved per character. You can also use `/levelingguide mode current`, `/levelingguide mode a`, or `/levelingguide mode b`.
+
+- **Current route** is the default and uses the existing guide behavior.
+- **A · Committed hub loops** keeps the outdoor arrow pointed at the current stop while it remains actionable. Nearby activities are optional. Choose **Do nearby work** in **LG** to follow the suggestion, then **Return to pinned stop** to resume early. Completing the nearby activity also resumes the pinned stop.
+- **B · Regional route** keeps Horde in the Barrens from levels 22–24 before Stonetalon. Alliance Humans stay in Redridge from levels 18–20 before Duskwood. The guide waits for the rejoin level, even if you finish the named quests early. Shadowfang Keep remains available from **Revisit** after the Horde rejoin. Other Alliance starts use the current itinerary. You can switch to **Current route** at any point to take the original branch.
+
+### Playtest trace
+
+Open **LG** and choose **Start playtest trace**, or type `/levelingguide trace start`. The trace timestamps guide targets, navigation changes, route decisions, quest-log progress, quest turn-ins, maps, and level and XP checkpoints. Recording starts off. If you leave it on, it resumes at your next login or `/reload`.
+
+Click **Note** on the tracker or type `/lgn` to open a quick note box. Press **Enter** or click **Log note** to save it. The tracker briefly shows **Logged**, and chat confirms the event number. You can also type `/lgn <text>` to log it directly or use **LG → Add playtest note** while the tracker is hidden. Notes can be added when recording is stopped and are kept with the same trace.
+
+Choose **Stop playtest trace** or type `/levelingguide trace stop` when finished. Choose **Copy playtest trace** or type `/levelingguide trace` to view it, then use **Ctrl+A** and **Ctrl+C** to copy it. The last 1,200 events are kept locally per character. After logging out or reloading, the same trace is in the `playTrace` field of that character's `SavedVariables/LevelingGuide.lua`. The guide records coarse in-game positions alongside decisions and only includes free-form text when you add a note. It keeps no continuous movement history and sends no trace data anywhere.
+
+In the minimap **LG** menu, turn on **Dungeon reminders** to see upcoming dungeon prep while questing. **Show prep** opens the dungeon branch and saves your outdoor stop. **Keep questing** dismisses the reminder or leaves a selected dungeon branch. For a selected dungeon with accepted quests, **Run with current quests** lets you start before finishing all available prep.

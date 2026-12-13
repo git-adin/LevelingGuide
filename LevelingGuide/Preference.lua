@@ -24,7 +24,7 @@ end
 function ns.zoneExtras(step, race, faction, classID, level, isTurnedIn)
     local result = {}
     if step.dungeon then return result end
-    local zone = zones[step.id] or zones[step.id:match("^[^_]+")]
+    local zone = step.zone or zones[step.id] or zones[step.id:match("^[^_]+")]
     if step.id == "ungoro_45_49" and level < 48 then zone = "Feralas" end
     local candidates = ns.foreverQuests[zone]
     if not candidates then return result end

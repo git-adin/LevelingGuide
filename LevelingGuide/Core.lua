@@ -31,25 +31,51 @@ local function translateCursor(fromSteps, toSteps, index)
     return closest
 end
 
+function ns.keepRegionalActions(actions, map)
+    if not map then return end
+    for i = #actions, 1, -1 do
+        local action = actions[i]
+        local points = {}
+        for _, point in ipairs(action.points or {}) do
+            if point[1] == map then points[#points + 1] = point end
+        end
+        if action.points then action.points = points end
+        if not action.point or action.point[1] ~= map then action.point = points[1] end
+        if not action.point then table.remove(actions, i) end
+    end
+end
+
 local events = CreateFrame("Frame")
 events:RegisterEvent("ADDON_LOADED")
-events:SetScript("OnEvent", function(self, event, loadedAddon)
+events:SetScript("OnEvent", function(self, event, loadedAddon, rewardXP)
     if event == "GOSSIP_SHOW" or event == "GOSSIP_CLOSED" then
         if readOffers then readOffers(event == "GOSSIP_SHOW") end
         return
     end
     if event == "PLAYER_LOGOUT" then
         if savePace then savePace() end
+        if ns.playTrace then ns.playTrace:record("SESSION_END", "logout/reload") end
+        return
+    end
+    if event == "QUEST_TURNED_IN" then
+        if ns.playTrace then ns.playTrace:turnIn(loadedAddon, rewardXP) end
         return
     end
     if event == "TAXIMAP_OPENED" then
         if checkTaxiOffer then checkTaxiOffer() end
         return
     end
+    if event == "PLAYER_ENTERING_WORLD" and not waitingForIdentity and refreshGuide then
+        if initializeGuide then initializeGuide(event) end
+        refreshGuide(true)
+        return
+    end
     if event == "QUEST_LOG_UPDATE" or event == "PLAYER_LEVEL_UP" or event == "PLAYER_XP_UPDATE"
-        or event == "UPDATE_FACTION" or event == "BAG_UPDATE_DELAYED" or event == "ZONE_CHANGED_NEW_AREA" then
+        or event == "UPDATE_FACTION" or event == "SKILL_LINES_CHANGED" or event == "BAG_UPDATE_DELAYED" or event == "ZONE_CHANGED_NEW_AREA" or event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS" then
         if event == "QUEST_LOG_UPDATE" and initializeGuide then initializeGuide(event) end
-        if refreshGuide then refreshGuide(event == "QUEST_LOG_UPDATE") end
+        if refreshGuide then
+            refreshGuide(event == "QUEST_LOG_UPDATE", event == "PLAYER_LEVEL_UP" or event == "PLAYER_XP_UPDATE")
+        end
         return
     end
     if (event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD") and not waitingForIdentity then
@@ -64,12 +90,14 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
     self:UnregisterEvent("ADDON_LOADED")
 
     local preferForever = not (type(LevelingGuideDB) == "table" and LevelingGuideDB.preferForever == false)
+    local mode = type(LevelingGuideDB) == "table" and LevelingGuideDB.routeTestMode
+    if mode ~= "a" and mode ~= "b" then mode = "current" end
 
     if ns.routeFor then
         local _, _, race = UnitRace("player")
         local faction = UnitFactionGroup("player")
         characterRace, characterFaction = race, faction
-        local selected = ns.routeFor(race, faction, preferForever)
+        local selected = ns.routeFor(race, faction, preferForever, mode)
         if not selected then
             waitingForIdentity = true
             self:RegisterEvent("PLAYER_LOGIN")
@@ -86,6 +114,9 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
     if type(LevelingGuideDB) ~= "table" then LevelingGuideDB = {} end
     if LevelingGuideDB.preferForever == nil then LevelingGuideDB.preferForever = true end
     local db = LevelingGuideDB
+    db.routeTestMode = mode
+    ns.playTrace = ns.attachPlayTrace(db, addonName, characterRace, characterFaction)
+    local experiment = {}
     db.deferred = type(db.deferred) == "table" and db.deferred or {}
     local steps = type(ns.steps) == "table" and ns.steps or {}
     local cursor = tonumber(db.currentStep)
@@ -236,7 +267,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
     local displayedStep
     local expanded, activePin = false, nil
     local activeObjectives, compactText, trackingQuest = {}, "", nil
-    local localWork = {}
+    local localWork, enRouteQuest, nearbyHandins = {}, nil, {}
     local loggedObjectives, trackedObjectives = {}, {}
     local loggedIDs, readyTurnins, acceptedRows = {}, {}, nil
     local lastRoutePosition
@@ -325,16 +356,19 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         readyTurnins = {}
         local api = C_QuestLog or {}
         local count = api.GetNumQuestLogEntries or GetNumQuestLogEntries
+        local header
         for index = 1, count and count() or 0 do
             local id, title, complete, frequency
             if api.GetInfo then
                 local info = api.GetInfo(index)
-                if info and not info.isHeader then
+                if info and info.isHeader then
+                    header = info.title
+                elseif info then
                     id, title, complete, frequency = info.questID, info.title, info.isComplete, info.frequency
                 end
             elseif GetQuestLogTitle then
-                local name, _, _, header, _, ready, cadence, questID = GetQuestLogTitle(index)
-                if not header then id, title, complete, frequency = questID, name, ready, cadence end
+                local name, _, _, isHeader, _, ready, cadence, questID = GetQuestLogTitle(index)
+                if isHeader then header = name else id, title, complete, frequency = questID, name, ready, cadence end
             end
             if not (issecretvalue and issecretvalue(id)) and type(id) == "number" and id > 0 then
                 title = title or ("Quest " .. id)
@@ -349,16 +383,17 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 if status ~= "done" or repeatable then
                     -- Presence in the log establishes acceptance even when the status API is absent.
                     status = (status == "turnin" or complete == true or complete == 1) and "turnin" or "objective"
-                    local row = {id = id, title = title, status = status}
+                    local row = {id = id, title = title, status = status, header = header}
                     if status == "objective" and api.GetQuestObjectives then
                         local ok, objectives = pcall(api.GetQuestObjectives, id)
                         if ok and type(objectives) == "table" then row.objectives = objectives end
                     end
                     accepted[#accepted + 1] = row
                 end
-                if data and status == "turnin" and data.finish then
+                local routeAllowed = not ns.professionRouteAllowed or ns.professionRouteAllowed(title, status)
+                if routeAllowed and data and status == "turnin" and data.finish then
                     readyTurnins[#readyTurnins + 1] = {id = id, title = title}
-                elseif data and status == "objective" and data.objective and not barkskinGoals[id] then
+                elseif routeAllowed and data and status == "objective" and data.objective and not data.passiveObjectives and not barkskinGoals[id] then
                     quests[#quests + 1] = {quest = {id = id, title = title}, point = data.objective}
                 end
             end
@@ -409,6 +444,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         end
         local result = ns.catchUp(steps, context)
         if not result or not result.index then return false end
+        ns.playTrace:record("RESUME", ("step=%s source=%s"):format(steps[result.index] and steps[result.index].id or "end", result.reason or "?"))
         cursor, current, db.currentStep = result.index, result.index, result.index
         needsCatchUp, initializeGuide = false, nil
         db.initialized = true
@@ -423,13 +459,140 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         if ns.routes and ns.routes.cancel then ns.routes.cancel(loopTag) end
     end
 
+    local function needsUndercityElevator(here, goal)
+        -- The city map overlays the surface ruins and the underground city.
+        return here and goal and here[1] == 1458 and goal[1] == 1458
+            and here[2] >= 0.60 and here[2] <= 0.72 and here[3] <= 0.26 and goal[3] >= 0.30
+    end
+
+    local dungeonNamesByInstance = {[389] = "Ragefire Chasm", [43] = "Wailing Caverns"}
+    local showingDungeon = false
+    local function insideDungeon()
+        local name, instanceType, _, _, _, _, _, instanceID
+        if GetInstanceInfo then name, instanceType, _, _, _, _, _, instanceID = GetInstanceInfo() end
+        if issecretvalue then
+            if issecretvalue(name) then name = nil end
+            if issecretvalue(instanceType) then instanceType = nil end
+            if issecretvalue(instanceID) then instanceID = nil end
+        end
+        local inside, kind
+        if IsInInstance then inside, kind = IsInInstance() end
+        local knownName = dungeonNamesByInstance[instanceID]
+        if instanceType == "party" or knownName or inside and kind == "party" then
+            return true, knownName or name or GetRealZoneText and GetRealZoneText()
+        end
+        return false
+    end
+
+    local function dungeonKey(name)
+        if not name or issecretvalue and issecretvalue(name) then return end
+        local key = name:lower():gsub("%s*%b()", ""):gsub("^the ", "")
+            :gsub("%s*[:%-].*$", ""):gsub("[^%w]", "")
+        if key == "stockades" or key == "stormwindstockades" then return "stockade" end
+        if key == "scarletlibrary" or key == "scarletarmory" or key == "scarletcathedral"
+            or key == "scarletgraveyard" then return "scarletmonastery" end
+        return key ~= "" and key or nil
+    end
+    local dungeonQuests, dungeonForQuest
+    local function dungeonMembers(key)
+        if not dungeonQuests then
+            dungeonQuests = {}
+            dungeonForQuest = {}
+            local function indexRoute(route)
+                for _, step in ipairs(route or {}) do
+                    if step.dungeon then
+                        local name = dungeonKey(step.title)
+                        if name then
+                            local ids = dungeonQuests[name] or {}
+                            for _, quest in ipairs(step.quests or {}) do
+                                if not quest.dungeonPrep then
+                                    ids[quest.id] = true
+                                    dungeonForQuest[quest.id] = step.title:gsub("%s*%b()", "")
+                                end
+                            end
+                            dungeonQuests[name] = ids
+                        end
+                    end
+                end
+            end
+            indexRoute(steps)
+            if ns.routeFor then
+                indexRoute(ns.routeFor(1, "Alliance", true))
+                indexRoute(ns.routeFor(3, "Alliance", true))
+                indexRoute(ns.routeFor(96, "Horde", true))
+            end
+        end
+        return dungeonQuests[key]
+    end
+    local outdoorDungeonObjectives = {
+        [959] = true, [6981] = true, [1052] = true, [93601] = true,
+        [6563] = true, [6626] = true, [92346] = true,
+    }
+    local runCurrentDungeon
+    local function dungeonPlan(step, here)
+        local prepared, turnins, pending = {}, {}, {}
+        local logStatus, logRows, members = {}, {}, {}
+        for _, quest in ipairs(step.quests or {}) do members[quest.id] = true end
+        for _, row in ipairs(acceptedRows or {}) do
+            if members[row.id] then
+                logStatus[row.id] = row.status
+                logRows[#logRows + 1] = row
+            end
+        end
+        local function dungeonStatus(id) return logStatus[id] or statusFor(id) end
+        for _, quest in ipairs(step.quests or {}) do
+            local status = dungeonStatus(quest.id)
+            if not quest.dungeonPrep and not outdoorDungeonObjectives[quest.id] then
+                if status == "objective" and not quest.deliver then prepared[#prepared + 1] = quest end
+                if status == "turnin" or status == "objective" and quest.deliver then
+                    turnins[#turnins + 1] = quest
+                end
+            end
+        end
+        for _, action in ipairs(ns.collectQuestActions(step.quests, dungeonStatus, playerLevel(), logRows, {
+            faction = characterFaction, race = characterRace,
+            classID = UnitClass and select(3, UnitClass("player")), currentMap = here and here[1],
+        })) do
+            local quest = action.quest
+            if not quest.quick and (action.status == "pickup" or quest.dungeonPrep
+                or action.status == "objective" and outdoorDungeonObjectives[quest.id]) then
+                pending[quest.id] = true
+            end
+        end
+        return prepared, turnins, pending
+    end
+
+    local function objectiveDungeon(id)
+        if not dungeonForQuest then dungeonMembers("") end
+        if not outdoorDungeonObjectives[id] then return dungeonForQuest[id] end
+    end
+
     local function samePoint(a, b)
         return a and b and a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
     end
 
+    local function dungeonPrepAction(step, actions, here)
+        if not step.dungeon then return end
+        for _, action in ipairs(actions) do
+            local point = action.point
+            if action.quest.entrancePickup and action.status == "pickup" and point and here
+                and point[1] == here[1] and (point[2] - here[2])^2 + (point[3] - here[3])^2 <= 0.018^2 then
+                return action
+            end
+        end
+        for _, quest in ipairs(step.quests or {}) do
+            if quest.dungeonPrep and not quest.quick then
+                for _, action in ipairs(actions) do
+                    if action.quest.id == quest.id and action.point then return action end
+                end
+            end
+        end
+    end
+
     local function itinerary(step, candidates, accepted, here, legacy, advance)
         local routes = ns.routes
-        local supported = not step.dungeon and ns.questEvidence and ns.collectQuestActions and ns.questLoop
+        local stableStop = db.routeTestMode == "a" and not step.dungeon
+        local supported = ns.questEvidence and ns.collectQuestActions and ns.questLoop
             and routes and routes.toWorld and routes.find and IsInInstance and not IsInInstance()
         local continent = supported and here and routes.toWorld(here[1], here[2] * 100, here[3] * 100)
         if supported and not here and loop and loop.step == step then
@@ -458,8 +621,9 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         end
         useLoop = true
         if not loop or loop.step ~= step or loop.continent ~= continent then
+            local pinned = stableStop and loop and loop.step == step and loop.pinned
             invalidateLoop()
-            loop = {step = step, continent = continent, generation = 0, committed = {}}
+            loop = {step = step, continent = continent, generation = 0, committed = {}, pinned = pinned}
         end
         local session = loop
         session.positionMissing = nil
@@ -500,6 +664,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         end
         local evidence = session.evidence
         evidence.race, evidence.faction = characterRace, characterFaction
+        evidence.currentMap = here[1]
         evidence.classID = type(UnitClass) == "function" and select(3, UnitClass("player")) or nil
         evidence.offers = nil
         if gossipPoint and gossipPoint[1] == here[1] then
@@ -515,6 +680,171 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             end
         end
         local actions = ns.collectQuestActions(candidates, statusFor, level, accepted, evidence) or {}
+        ns.keepRegionalActions(actions, step.regionalMap)
+        local branchQuests = {}
+        if step.dungeon then
+            for _, quest in ipairs(step.quests or {}) do branchQuests[quest.id] = true end
+        end
+        for i = #actions, 1, -1 do
+            local action = actions[i]
+            if action.status == "objective" and (objectiveDungeon(action.quest.id)
+                or step.dungeon and (not branchQuests[action.quest.id] or action.quest.skipPrepObjective)) then
+                table.remove(actions, i)
+            end
+        end
+        session.deferredTravel = nil
+        if not step.dungeon then
+            local canWorkHere
+            for _, action in ipairs(actions) do
+                if action.point and action.point[1] == here[1] and not action.quest.quick then
+                    canWorkHere = true
+                    break
+                end
+            end
+            if canWorkHere then
+                for i = #actions, 1, -1 do
+                    local action = actions[i]
+                    local point = action.point
+                    if action.status == "turnin" and point and point[1] ~= here[1]
+                        and not (session.pinned and action.key == session.pinned.key) then
+                        local destination = routes.toWorld(point[1], point[2] * 100, point[3] * 100)
+                        if destination and destination ~= continent then
+                            session.deferredTravel = action
+                            table.remove(actions, i)
+                        end
+                    end
+                end
+            end
+        end
+        local prep = dungeonPrepAction(step, actions, here)
+        for _, action in ipairs(actions) do
+            local followup = action.quest.unlockNearby
+            local followupData = followup and ns.questActions[followup]
+            local point = action.point
+            if not prep and followupData and action.status == "turnin" and level >= (followupData.minimum or 1)
+                and statusFor(followup) == "pickup" and point and point[1] == here[1]
+                and (point[2] - here[2])^2 + (point[3] - here[3])^2 <= 0.085^2 then
+                prep = action
+            end
+        end
+        for _, action in ipairs(actions) do
+            if (action.quest.enRouteQuest or action.quest.hubHandoff) and action.point
+                and (action.status == "pickup" or action.status == "turnin")
+                and (action.point[2] - here[2])^2 + (action.point[3] - here[3])^2 <= 0.085^2
+                and action.point[1] == here[1] then
+                for i = #actions, 1, -1 do
+                    if actions[i].quest.id == action.quest.enRouteQuest and actions[i].status == "objective"
+                        and not (session.pinned and actions[i].key == session.pinned.key) then
+                        table.remove(actions, i)
+                    end
+                end
+                prep, enRouteQuest = action, action.quest.enRouteQuest
+                break
+            end
+        end
+        local circuit = step.fieldCircuit
+        local fieldAnchor
+        if not prep and circuit and here[1] == circuit.map then
+            local function within(bounds)
+                return bounds and here[2] >= bounds[1] and here[2] <= bounds[2]
+                    and here[3] >= bounds[3] and here[3] <= bounds[4]
+            end
+            local onReturn = within(circuit.returnBounds)
+            if within(circuit.bounds) or onReturn then
+                local _, x, y = routes.toWorld(here[1], here[2] * 100, here[3] * 100)
+                local fieldQuests = {}
+                for _, id in ipairs(circuit.objectives) do fieldQuests[id] = true end
+                local function nearestObjective(eligible)
+                    local best, bestDistance
+                    for _, action in ipairs(actions) do
+                        local id, point = action.quest.id, action.point
+                        if eligible[id] and action.status == "objective" and loggedIDs[id]
+                            and point and point[1] == here[1] then
+                            local _, px, py = routes.toWorld(point[1], point[2] * 100, point[3] * 100)
+                            if px and x then
+                                local distance = (x - px)^2 + (y - py)^2
+                                if not bestDistance or distance < bestDistance then
+                                    best, bestDistance = action, distance
+                                end
+                            end
+                        end
+                    end
+                    return best
+                end
+                fieldAnchor = nearestObjective(fieldQuests)
+                if fieldAnchor then
+                    enRouteQuest = circuit.alongTheWay
+                elseif circuit.alongTheWay then
+                    fieldQuests[circuit.alongTheWay] = true
+                    fieldAnchor = nearestObjective(fieldQuests)
+                end
+                if not fieldAnchor and onReturn and circuit.returnObjective then
+                    fieldQuests[circuit.returnObjective] = true
+                    fieldAnchor = nearestObjective(fieldQuests)
+                end
+                if not fieldAnchor and onReturn then
+                    for _, action in ipairs(actions) do
+                        if action.quest.id == circuit.returnObjective and action.status == "turnin"
+                            and action.point and action.point[1] == here[1] then
+                            prep = action
+                            break
+                        end
+                    end
+                end
+                if fieldAnchor then
+                    prep = fieldAnchor
+                    for i = #actions, 1, -1 do
+                        local action = actions[i]
+                        local point = action.point
+                        local nearby
+                        if action.status ~= "objective" and point and point[1] == here[1] then
+                            local _, px, py = routes.toWorld(point[1], point[2] * 100, point[3] * 100)
+                            nearby = px and (x - px)^2 + (y - py)^2 <= 120^2
+                        end
+                        if not nearby and not (action.status == "objective" and fieldQuests[action.quest.id])
+                            and not (session.pinned and action.key == session.pinned.key) then
+                            table.remove(actions, i)
+                        end
+                    end
+                end
+            end
+        end
+        if not step.dungeon and not prep and #session.committed == 0 then
+            local _, x, y = routes.toWorld(here[1], here[2] * 100, here[3] * 100)
+            local function nearby(point, radius)
+                if not point or point[1] ~= here[1] then return false end
+                local _, px, py = routes.toWorld(point[1], point[2] * 100, point[3] * 100)
+                if not x or not px then return false end
+                local distance = (px - x)^2 + (py - y)^2
+                return distance <= radius^2 and distance
+            end
+            local hasWork
+            for _, action in ipairs(actions) do
+                if action.status == "objective" and action.multiCount and action.trackable then
+                    for _, point in ipairs(action.points or {}) do
+                        if nearby(point, 110) then hasWork = true; break end
+                    end
+                end
+                if hasWork then break end
+            end
+            if hasWork then
+                local best
+                for _, action in ipairs(actions) do
+                    if action.status == "pickup" and not action.quest.quick then
+                        local distance = nearby(action.point, 300)
+                        if distance and (not best or distance < best) then prep, best = action, distance end
+                    end
+                end
+            end
+        end
+        if prep and prep.quest.entrancePickup then
+            local pickups = {}
+            for _, action in ipairs(actions) do
+                if action.quest.entrancePickup and action.status == "pickup"
+                    and samePoint(action.point, prep.point) then pickups[#pickups + 1] = action end
+            end
+            return pickups, actions
+        end
         local byKey, signature = {}, {}
         for _, action in ipairs(actions) do
             if action.status == "objective" and barkskinGoals[action.quest.id] then
@@ -552,9 +882,40 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 remaining[#remaining + 1] = currentAction
             end
         end
+        remaining.alongside = session.committed.alongside
         session.committed = remaining
+        local localPrep = prep
+        if step.id == "rol" then
+            for _, action in ipairs(actions) do
+                if action.quest.id == 447 and action.status == "objective"
+                    and action.point and action.point[1] == here[1] then
+                    localPrep = action
+                    break
+                end
+            end
+        end
+        local pinned = session.pinned
+        if pinned and atPoint(byKey[pinned.key], pinned.point) then
+            localPrep = nil
+            if not remaining[1] or not samePoint(remaining[1].point, pinned.point) then
+                local held = {}
+                for name, value in pairs(byKey[pinned.key]) do held[name] = value end
+                held.point, held.stop = pinned.point, 0
+                table.insert(remaining, 1, held)
+            end
+        elseif pinned then
+            local status = statusFor(pinned.quest.id)
+            if status == pinned.status or status == "unavailable" then
+                session.pinMessage = "Previous stop unavailable · " .. pinned.quest.title
+            end
+            session.pinned = nil
+        end
         local final = remaining[#remaining]
-        local anchor = final or byKey[session.anchor or false]
+        if localPrep and (not final or final.key ~= localPrep.key) then
+            remaining, final = {}, nil
+            session.committed = remaining
+        end
+        local anchor = localPrep or final or byKey[session.anchor or false]
         local legacyPrimary = legacy[1]
         if not final and legacyPrimary and legacyPrimary.status == "objective"
             and barkskinGoals[legacyPrimary.quest.id] then
@@ -568,8 +929,11 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             local fallback
             anchor = nil
             for _, action in ipairs(actions) do
-                if action.point and (not fallback or action.key < fallback.key) then fallback = action end
-                if action.point and primary and action.quest.id == primary.quest.id and action.status == primary.status then
+                if action.point and not action.quest.quick and (not fallback or action.key < fallback.key) then
+                    fallback = action
+                end
+                if action.point and not action.quest.quick and primary and action.quest.id == primary.quest.id
+                    and action.status == primary.status then
                     anchor = action
                     break
                 end
@@ -577,7 +941,10 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             if not anchor then
                 for _, quest in ipairs(candidates) do
                     for _, action in ipairs(actions) do
-                        if action.point and action.quest.id == quest.id then anchor = action; break end
+                        if action.point and not action.quest.quick and action.quest.id == quest.id then
+                            anchor = action
+                            break
+                        end
                     end
                     if anchor then break end
                 end
@@ -597,13 +964,14 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             ns.questLoop(here, anchor, actions, function(from, to, callback)
                 if not valid() then return end
                 local job = routes.find(from[1], from[2] * 100, from[3] * 100,
-                    to[1], to[2] * 100, to[3] * 100, {player = true, swim = false,
+                    to[1], to[2] * 100, to[3] * 100, {player = true, swim = false, preferRoads = true,
                         tag = loopTag, budgetMs = 2, callback = function(path)
                             if valid() then callback(path) end
                         end})
                 if not job and valid() then callback(nil) end
             end, function(result)
                 if not valid() or not result then return end
+                if session.pinned and (not result[1] or not samePoint(result[1].point, session.pinned.point)) then return end
                 local index = 1
                 for _, stop in ipairs(result) do
                     if remaining[index] and stop.key == remaining[index].key
@@ -612,7 +980,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 if index <= #remaining then return end
                 session.committed = result
                 if not synchronous then refreshGuide() end
-            end)
+            end, not step.dungeon)
             synchronous = false
         end
         local ordered = #session.committed > 0 and session.committed or anchor and {anchor} or legacy
@@ -625,14 +993,41 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             if c ~= continent or not a or not b then return math.huge end
             return math.sqrt((originX - a)^2 + (originY - b)^2)
         end
+        if stableStop then
+            session.pinned = head and head.point and head.key and head or nil
+            local included, closest = {}, 120
+            for _, action in ipairs(ordered) do
+                if action.stop ~= head.stop then break end
+                if action.key then included[action.key] = true end
+            end
+            session.nearby = nil
+            local detour = byKey[session.detour or false]
+            if detour and detour.point then return {detour}, actions end
+            if session.detour then ns.playTrace:record("DETOUR_END", "action=" .. session.detour) end
+            session.detour = nil
+            if x and y then
+                for _, action in ipairs(actions) do
+                    if action.point and action.point[1] == here[1] and not included[action.key] then
+                        local distance = yards(x, y, action.point)
+                        if distance < closest then session.nearby, closest = action, distance end
+                    end
+                end
+            end
+            return ordered, actions
+        end
         if not head or not x or not y then return ordered, actions end
         local headDistance = yards(x, y, head.point)
+        local canFinishLocal = not step.dungeon and (head.status == "objective"
+            or head.status == "turnin" and head.quest.enRouteQuest)
         local nearby, nearest
         for _, action in ipairs(actions) do
-            if action.status == "turnin" and action.point and action.point[1] == here[1] then
+            if (action.status == "turnin" or action.status == "pickup") and action.point
+                and action.point[1] == here[1] then
                 local distance = yards(x, y, action.point)
-                local localStop = distance <= 220 and distance + 120 < headDistance
-                local regionalStop = head.point and head.point[1] == here[1]
+                local immediate = canFinishLocal and distance <= 120
+                local localStop = immediate or action.status == "turnin" and distance <= 220
+                    and distance + 120 < headDistance
+                local regionalStop = not fieldAnchor and action.status == "turnin" and not step.dungeon and not action.quest.quick and head.point and head.point[1] == here[1]
                     and distance <= 1800 and distance <= headDistance * 1.35
                 if action.key ~= head.key and (localStop or regionalStop)
                     and (not nearest or distance < nearest or distance == nearest and action.key < nearby.key) then
@@ -655,7 +1050,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             local function requestCost(point, field, tag)
                 local job = routes.find(here[1], here[2] * 100, here[3] * 100,
                 point[1], point[2] * 100, point[3] * 100, {
-                    player = true, swim = false, tag = loopTag .. tag, budgetMs = 2,
+                    player = true, swim = false, preferRoads = true, tag = loopTag .. tag, budgetMs = 2,
                     callback = function(path)
                         if loop ~= session or session.localTurnin ~= detour then return end
                         local cost = path and not path.link and not path.straightEnd and path.yards or false
@@ -673,7 +1068,8 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             synchronous = false
         end
         local beatsHead = detour.yards and (
-            detour.yards <= 350 and detour.yards + 90 < headDistance
+            canFinishLocal and nearest <= 120 and detour.yards <= 180
+            or detour.yards <= 350 and detour.yards + 90 < headDistance
             or detour.previousYards and detour.yards + 450 < detour.previousYards
                 and detour.yards < detour.previousYards * 0.7)
         if not beatsHead then
@@ -688,7 +1084,8 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         end
         addLocal(nearby)
         for _, action in ipairs(actions) do
-            if not included[action.key] and action.status == "turnin" and samePoint(nearby.point, action.point) then
+            if not included[action.key] and (action.status == "turnin" or action.status == "pickup")
+                and samePoint(nearby.point, action.point) then
                 addLocal(action)
             end
         end
@@ -698,7 +1095,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         return promoted, actions
     end
 
-    refreshGuide = function(advance)
+    refreshGuide = function(advance, checkRegionalLevel)
         completed = {}
         if type(GetQuestsCompleted) == "function" then GetQuestsCompleted(completed) end
         if C_QuestLog and type(C_QuestLog.GetAllCompletedQuestIDs) == "function" then
@@ -708,16 +1105,64 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         local step = steps[current]
         activePin = nil
         activeObjectives = {}
-        localWork = {}
+        localWork, enRouteQuest, nearbyHandins = {}, nil, {}
         useLoop = false
-        if ns.nextActions and (not acceptedRows or advance == true) then
+        local inDungeon, name = insideDungeon()
+        if ns.nextActions and (not acceptedRows or advance == true or inDungeon ~= showingDungeon) then
             loggedObjectives, acceptedRows = readObjectivesInLog()
+        end
+        if guideUI then guideUI:hideDungeonReminder() end
+        showingDungeon = inDungeon
+        if inDungeon then
+            if ns.playTrace:enabled() then
+                ns.playTrace:observe(step, position(), playerLevel(), name or "Dungeon")
+                ns.playTrace:questLog(acceptedRows)
+                ns.playTrace:target(nil, "instance")
+            end
+            runCurrentDungeon = nil
+            local key = dungeonKey(name)
+            local members = key and dungeonMembers(key) or {}
+            invalidateLoop()
+            loop = nil
+            heading:SetText(name or "Dungeon")
+            progress:SetText("Lv. " .. playerLevel())
+            local lines = {}
+            for _, row in ipairs(acceptedRows or {}) do
+                if members[row.id] or key and dungeonKey(row.header) == key then
+                    lines[#lines + 1] = row.title
+                    if row.status == "turnin" then lines[#lines + 1] = "  Ready to turn in" end
+                    for _, objective in ipairs(row.objectives or {}) do
+                        if objective.text and not objective.finished then lines[#lines + 1] = "  " .. objective.text end
+                    end
+                end
+            end
+            compactText = #lines > 0 and table.concat(lines, "\n") or "Check the quest log for dungeon objectives."
+            detail:Show()
+            detail:SetText(compactText)
+            questStatus:SetText("")
+            content:SetHeight(detail:GetStringHeight() + 16)
+            if updateNavigation then updateNavigation() end
+            if fitSlim then fitSlim() end
+            return
+        end
+        if (advance or checkRegionalLevel) and step and step.regionalUntil
+            and playerLevel() >= step.regionalUntil and not db.revisitStep then
+            local rejoin = findStep(steps, step.regionalRejoin)
+            if rejoin and rejoin > current then
+                ns.playTrace:record("REGIONAL_REJOIN", "from=" .. step.id .. " to=" .. step.regionalRejoin)
+                for index = current + 1, rejoin - 1 do
+                    if steps[index].dungeon then db.deferred[steps[index].id] = true end
+                end
+                current, cursor, db.currentStep = rejoin, rejoin, rejoin
+                step = steps[current]
+            end
         end
         if advance == true and ns.nextActions and not db.revisitStep then
             while step and not step.dungeon and step.quests and #step.quests > 0 do
+                if step.regionalUntil then break end
                 local done = true
                 for _, quest in ipairs(step.quests) do
-                    if statusFor(quest.id) ~= "done" then done = false; break end
+                    if not quest.optional and statusFor(quest.id) ~= "done" then done = false; break end
                 end
                 if not done then break end
                 current = current + 1
@@ -729,6 +1174,11 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             invalidateLoop()
             loop = nil
         end
+        if ns.playTrace:enabled() then
+            ns.playTrace:observe(step, position(), playerLevel())
+            ns.playTrace:questLog(acceptedRows)
+            if not step or not ns.nextActions then ns.playTrace:target(nil, "guide") end
+        end
         if step then
             if displayedStep ~= step.id and scroll.SetVerticalScroll then scroll:SetVerticalScroll(0) end
             displayedStep = step.id
@@ -736,10 +1186,24 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             progress:SetText("Step " .. current .. " / " .. #steps .. "  |  Suggested " .. (level and ("level " .. level) or "level —") .. "  |  You: " .. playerLevel())
             heading:SetText((step.dungeon and "Optional dungeon: " or "Outdoor route: ") .. tostring(step.title or step.id or "Untitled step"))
             detail:SetText(tostring(step.text or ""))
-            local questLines, candidates = {}, {}
+            local questLines, candidates, alongside = {}, {}, {}
             for _, quest in ipairs(step.quests or {}) do
-                candidates[#candidates + 1] = quest
-                questLines[#questLines + 1] = questState(quest.id) .. tostring(quest.title or ("Quest " .. tostring(quest.id)))
+                if not quest.classID or UnitClass and select(3, UnitClass("player")) == quest.classID then
+                    candidates[#candidates + 1] = quest
+                    questLines[#questLines + 1] = questState(quest.id) .. tostring(quest.title or ("Quest " .. tostring(quest.id)))
+                end
+            end
+            local upcoming = steps[current + 1]
+            if not step.dungeon and not step.regionalUntil and upcoming and upcoming.dungeon
+                and upcoming.level <= playerLevel() + 2 then
+                local included = {}
+                for _, quest in ipairs(candidates) do included[quest.id] = true end
+                for _, quest in ipairs(upcoming.quests or {}) do
+                    if quest.dungeonPrep and not included[quest.id] and statusFor(quest.id) ~= "done" then
+                        candidates[#candidates + 1] = quest
+                        questLines[#questLines + 1] = "Dungeon prep · " .. quest.title
+                    end
+                end
             end
             if db.preferForever ~= false and ns.zoneExtras then
                 local extras = ns.zoneExtras(step, characterRace, characterFaction,
@@ -748,8 +1212,10 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 if type(extras) == "table" and #extras > 0 then
                     questLines[#questLines + 1] = "|cffffd36aForever optional quests|r"
                     for _, quest in ipairs(extras) do
-                        candidates[#candidates + 1] = quest
-                        questLines[#questLines + 1] = questState(quest.id) .. tostring(quest.title or ("Quest " .. tostring(quest.id)))
+                        if statusFor(quest.id) ~= "pickup" or not ns.professionPickupAllowed or ns.professionPickupAllowed(quest.title) then
+                            candidates[#candidates + 1] = quest
+                            questLines[#questLines + 1] = questState(quest.id) .. tostring(quest.title or ("Quest " .. tostring(quest.id)))
+                        end
                     end
                 end
             end
@@ -788,12 +1254,112 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                     local blocked = statusFor(quest.id) == "pickup" and ns.repBlock(quest.id)
                     if blocked then questLines[#questLines + 1] = quest.title .. " · " .. blocked end
                 end
-                local legacy = ns.nextActions(candidates, statusFor, playerLevel(), here,
-                    not step.dungeon and readyTurnins or nil, not step.dungeon and loggedObjectives or nil)
+                local function outdoorStatus(id)
+                    local status = statusFor(id)
+                    if status == "objective" and objectiveDungeon(id) then return "unavailable" end
+                    return status
+                end
+                local legacy = ns.nextActions(candidates, outdoorStatus, playerLevel(), here,
+                    not step.dungeon and not step.regionalMap and readyTurnins or nil,
+                    not step.dungeon and not step.regionalMap and loggedObjectives or nil)
+                ns.keepRegionalActions(legacy, step.regionalMap)
+                for i = #legacy, 1, -1 do
+                    if legacy[i].status == "objective" and objectiveDungeon(legacy[i].quest.id) then
+                        table.remove(legacy, i)
+                    end
+                end
+                if here and ns.quickQuestsByMap then
+                    local level = playerLevel()
+                    local listed = {}
+                    for _, quest in ipairs(candidates) do listed[quest.id] = true end
+                    for _, quest in ipairs(ns.quickQuestsByMap[here[1]] or {}) do
+                        if not listed[quest.id] and level >= quest.level - 2 and level <= quest.level + 5 then
+                            candidates[#candidates + 1] = quest
+                        end
+                    end
+                end
                 local actions, snapshot = itinerary(step, candidates, acceptedRows, here, legacy, advance == true)
-                if useLoop then
+                if step.dungeon and not useLoop then
+                    local prep = dungeonPrepAction(step, ns.collectQuestActions(step.quests, outdoorStatus,
+                        playerLevel(), acceptedRows, {currentMap = here and here[1],
+                            race = characterRace, faction = characterFaction}), here)
+                    if prep then actions = {prep} end
+                end
+                if step.dungeon then
+                    local prepared, turnins, pending = dungeonPlan(step, here)
+                    local key = dungeonKey(step.title)
+                    local members = dungeonMembers(key) or {}
+                    for _, row in ipairs(acceptedRows or {}) do
+                        local data = ns.questActions[row.id]
+                        if not members[row.id] and dungeonKey(row.header) == key
+                            and row.status == "turnin" and data and data.finish then
+                            turnins[#turnins + 1] = {id = row.id, title = row.title}
+                        end
+                    end
+                    local phase = "Dungeon prep"
+                    if #prepared > 0 and (not next(pending) or runCurrentDungeon == step.id) then
+                        phase = "Ready to run"
+                        invalidateLoop()
+                        loop, useLoop = nil, false
+                        actions = {{quest = {id = prepared[1].id, title = step.title}, status = "entry",
+                            point = step.entrance}}
+                    elseif #prepared == 0 and #turnins > 0 then
+                        phase = "Dungeon turn-ins"
+                        invalidateLoop()
+                        loop, useLoop = nil, false
+                        actions = ns.nextActions(turnins, function() return "turnin" end, playerLevel(), here)
+                    elseif not next(pending) then
+                        phase = "Dungeon"
+                    end
+                    heading:SetText(phase .. " · " .. step.title)
+                elseif guideUI and settings.dungeonReminders and not db.returnStep and not step.regionalUntil
+                    and not (InCombatLockdown and InCombatLockdown())
+                    and not (UnitOnTaxi and UnitOnTaxi("player")) then
+                    db.dungeonRemindersSeen = db.dungeonRemindersSeen or {}
+                    for index = current + 1, #steps do
+                        local dungeon = steps[index]
+                        if dungeon.dungeon and dungeon.level <= playerLevel() + 2
+                            and not db.deferred[dungeon.id] and not db.dungeonRemindersSeen[dungeon.id] then
+                            local prepared, _, pending = dungeonPlan(dungeon, here)
+                            if next(pending) or #prepared > 0 and dungeon.level <= playerLevel() then
+                                guideUI:showDungeonReminder(dungeon.title, next(pending) ~= nil, function(open)
+                                    db.dungeonRemindersSeen[dungeon.id] = true
+                                    if open then
+                                        db.returnStep, db.revisitStep = cursor, dungeon.id
+                                        current = index
+                                        frame:Show()
+                                        refreshGuide()
+                                    end
+                                end)
+                                break
+                            end
+                        end
+                    end
+                end
+                if useLoop and not step.dungeon then
+                    local marked = loop and loop.committed.alongside or {}
+                    local _, x, y
+                    if here then _, x, y = ns.routes.toWorld(here[1], here[2] * 100, here[3] * 100) end
+                    local function within(point, radius)
+                        if not point or not x or point[1] ~= here[1] then return false end
+                        local _, px, py = ns.routes.toWorld(point[1], point[2] * 100, point[3] * 100)
+                        return px and (x - px)^2 + (y - py)^2 <= radius^2
+                    end
                     for _, action in ipairs(snapshot or {}) do
-                        if action.status == "objective" and loggedIDs[action.quest.id]
+                        if db.routeTestMode ~= "a" and action.status == "turnin" and within(action.point, 45) then
+                            nearbyHandins[#nearbyHandins + 1] = action
+                        end
+                    end
+                    local head = actions[1]
+                    local protectNPC = head and (head.quest.enRouteQuest or head.quest.unlockNearby
+                        or head.quest.hubHandoff or head.quest.deliver
+                        or head.stop == 0 and within(head.point, 120))
+                    for _, action in ipairs(snapshot or {}) do
+                        if marked[action.key] then
+                            local id = action.quest.id
+                            alongside[id] = alongside[id] or {}
+                            alongside[id][action.objectiveIndex or 1] = true
+                        elseif (not protectNPC or #nearbyHandins > 0) and action.status == "objective" and loggedIDs[action.quest.id]
                             and not barkskinGoals[action.quest.id]
                             and (action.point or (ns.questActions[action.quest.id] or {}).trackingArea) then
                             localWork[#localWork + 1] = action
@@ -801,6 +1367,9 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                     end
                 end
                 local primary = actions[1]
+                if ns.playTrace:enabled() then
+                    ns.playTrace:guideTarget(primary, step.dungeon, useLoop and loop or nil)
+                end
                 activePin = primary and primary.point
                 local repGoal = primary and primary.status == "objective" and barkskinGoals[primary.quest.id]
                 if repGoal then activePin = nil end
@@ -808,16 +1377,18 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 for _, action in ipairs(actions) do
                     if useLoop and action.stop ~= primary.stop then break end
                     currentStop[#currentStop + 1] = action
-                    if useLoop and action.status == "objective" and action.trackable and action.point then
+                    if useLoop and action.status == "objective" and action.trackable and action.point
+                        and (db.routeTestMode ~= "a" or primary.status == "objective") then
                         activeObjectives[#activeObjectives + 1] = action
                     end
                 end
                 if not useLoop and primary and primary.status == "objective" then activeObjectives = actions end
                 local xp = UnitXP and UnitXPMax and UnitXPMax("player") or 0
-                progress:SetText("Lv. " .. playerLevel() .. (xp > 0 and (" · " ..
+                local modeLabel = db.routeTestMode ~= "current" and db.routeTestMode:upper() .. " · " or ""
+                progress:SetText(modeLabel .. "Lv. " .. playerLevel() .. (xp > 0 and (" · " ..
                     math.floor(100 * UnitXP("player") / xp) .. "%") or ""))
                 do
-                    local labels = {pickup = "Pick up", objective = "Do", turnin = "Turn in"}
+                    local labels = {pickup = "Pick up", objective = "Do", turnin = "Turn in", entry = "Enter"}
                     local function actionText(action)
                         local data = ns.questActions[action.quest.id]
                         if action.status == "objective" and data and data.passiveObjectives and action.objectiveText then
@@ -830,9 +1401,20 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                     for i = 1, math.min(#currentStop, 3) do
                         lines[i] = actionText(currentStop[i])
                     end
+                    if primary and needsUndercityElevator(here, primary.point) then
+                        lines[#lines + 1] = "Take the elevators down to Undercity"
+                    end
+                    if primary and primary.status == "entry" then
+                        local prepared = dungeonPlan(step, here)
+                        lines[#lines + 1] = #prepared .. " dungeon quests in your log"
+                        if not primary.point then lines[#lines + 1] = "Open Route for entrance directions" end
+                    end
                     if #currentStop > 3 then lines[#lines + 1] = "+" .. (#currentStop - 3) .. " nearby" end
                     if primary and primary.status == "objective" and primary.quest.hint then
                         lines[#lines + 1] = primary.quest.hint
+                    end
+                    if primary and primary.quest.id == 447 and primary.objectiveIndex == 2 then
+                        lines[#lines + 1] = "Head to the spiders. Kill grizzled bears along the way."
                     end
                     compactText = primary and table.concat(lines, "\n") or
                         (step.dungeon and "Check dungeon prep in Details, or defer and continue solo." or
@@ -884,6 +1466,12 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                                     if stops == 2 then break end
                                 end
                             end
+                            local deferred = loop and loop.deferredTravel
+                            if deferred then
+                                local info = C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(deferred.point[1])
+                                questLines[#questLines + 1] = "Later · " .. actionText(deferred)
+                                    .. (info and info.name and (" · " .. info.name) or "")
+                            end
                             local following = steps[current + 1]
                             if #questLines < 2 and following then
                                 questLines[#questLines + 1] = "Up next · " .. following.title
@@ -898,16 +1486,27 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             if here then
                 for _, row in ipairs(acceptedRows or {}) do
                     local data = ns.questActions[row.id]
-                    if row.status == "objective" and data and data.passiveObjectives then
+                    local passive = data and data.passiveObjectives
+                    if row.status == "objective" and (row.id == enRouteQuest or alongside[row.id] or passive) then
+                        local titleShown
                         for index, objective in ipairs(row.objectives or {}) do
                             local slot = objective.index or index
                             local label = objective.text
-                            if data.passiveObjectives[slot] and not objective.finished
-                                and not (issecretvalue and issecretvalue(label)) and type(label) == "string" then
-                                for _, point in ipairs(data.objectivePoints and data.objectivePoints[slot] or {}) do
-                                    if point[1] == here[1] then
-                                        alongTheWay[#alongTheWay + 1] = label
-                                        break
+                            local onRoute = row.id == enRouteQuest or alongside[row.id] and alongside[row.id][slot]
+                            if not objective.finished and not (issecretvalue and issecretvalue(label))
+                                and type(label) == "string" then
+                                if onRoute then
+                                    if not titleShown then
+                                        alongTheWay[#alongTheWay + 1] = "|cffffd36a" .. row.title .. "|r"
+                                        titleShown = true
+                                    end
+                                    alongTheWay[#alongTheWay + 1] = "  " .. label
+                                elseif passive and passive[slot] then
+                                    for _, point in ipairs(data.objectivePoints and data.objectivePoints[slot] or {}) do
+                                        if point[1] == here[1] then
+                                            alongTheWay[#alongTheWay + 1] = label
+                                            break
+                                        end
                                     end
                                 end
                             end
@@ -918,6 +1517,23 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             if #alongTheWay > 0 then
                 table.insert(alongTheWay, 1, "|cffffcd75Along the way|r")
                 table.insert(questLines, 1, table.concat(alongTheWay, "\n"))
+            end
+            if loop and loop.step == step and db.routeTestMode == "a" then
+                if loop.pinMessage then
+                    questLines[#questLines + 1] = loop.pinMessage
+                    loop.pinMessage = nil
+                end
+                if loop.detour then
+                    questLines[#questLines + 1] = "Optional detour · Use LG to return to the pinned stop"
+                elseif loop.nearby then
+                    questLines[#questLines + 1] = "Nearby (optional) · " .. loop.nearby.quest.title .. " · Open LG"
+                end
+            end
+            if step.regionalUntil then
+                questLines[#questLines + 1] = (playerLevel() < step.regionalUntil
+                    and "Stay here until level " .. step.regionalUntil
+                    or "Ready to rejoin · Use Next in the Route layout")
+                    .. ". Switch to Current in LG for the original route."
             end
             questStatus:SetText(#questLines > 0 and table.concat(questLines, "\n") or ns.nextActions and not expanded and "" or
                 (step.dungeon and "Optional branch. Defer it to continue the outdoor route, then revisit it later." or "Outdoor continuation"))
@@ -946,6 +1562,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             deferButton:SetShown(false)
             deferButton:SetEnabled(false)
         end
+        nextButton:SetEnabled(not step or not step.regionalUntil or playerLevel() >= step.regionalUntil)
         if pinButton then pinButton:SetEnabled(activePin ~= nil) end
         if updateNavigation then updateNavigation() end
         if fitSlim then fitSlim() end
@@ -969,12 +1586,19 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
     end
     backButton = button("LevelingGuideBackButton", "Back", 18, 76, function()
         if current > 1 then
+            ns.playTrace:record("MANUAL_BACK", "to=" .. steps[current - 1].id)
             current = current - 1
             if not db.returnStep then cursor = current; db.currentStep = cursor end
             refreshGuide()
         end
     end)
     nextButton = button("LevelingGuideNextButton", "Next", 100, 76, function()
+        local step = steps[current]
+        if step and step.regionalUntil and not db.returnStep then
+            if playerLevel() >= step.regionalUntil then refreshGuide(false, true) end
+            return
+        end
+        if step then ns.playTrace:record("MANUAL_NEXT", "from=" .. step.id) end
         if db.returnStep then
             current = db.returnStep
             cursor = current
@@ -987,9 +1611,11 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         end
         refreshGuide()
     end)
-    deferButton = button("LevelingGuideDeferButton", "Defer", 182, 76, function()
+    local function deferDungeon()
         local step = steps[current]
         if step and step.dungeon then
+            ns.playTrace:record("DUNGEON_DEFER", "step=" .. step.id)
+            runCurrentDungeon = nil
             db.deferred[step.id] = true
             if db.returnStep then
                 current = db.returnStep
@@ -1001,13 +1627,15 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             end
             refreshGuide()
         end
-    end)
+    end
+    deferButton = button("LevelingGuideDeferButton", "Defer", 182, 76, deferDungeon)
     revisitButton = button("LevelingGuideRevisitButton", "Revisit", 264, 76, function()
         local previous = tonumber(db.lastRevisitIndex) or 0
         for offset = 1, #steps do
             local index = ((previous + offset - 1) % #steps) + 1
             local step = steps[index]
             if step.dungeon and db.deferred[step.id] then
+                ns.playTrace:record("DUNGEON_REVISIT", "step=" .. step.id)
                 db.returnStep = cursor
                 db.revisitStep = step.id
                 db.lastRevisitIndex = index
@@ -1030,14 +1658,16 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             local pin = travelPin or not trackingQuest and activePin
             if not pin then return end
             local map, x, y = unpack(pin)
-            if C_Map and C_Map.SetUserWaypoint and UiMapPoint and UiMapPoint.CreateFromCoordinates
+            local canOpenMap = not (InCombatLockdown and InCombatLockdown())
+                and not (EditModeManagerFrame and EditModeManagerFrame:IsShown())
+            if canOpenMap and C_Map and C_Map.SetUserWaypoint and UiMapPoint and UiMapPoint.CreateFromCoordinates
                 and (not C_Map.CanSetUserWaypointOnMap or C_Map.CanSetUserWaypointOnMap(map)) then
                 C_Map.SetUserWaypoint(UiMapPoint.CreateFromCoordinates(map, x, y))
                 if C_SuperTrack and C_SuperTrack.SetSuperTrackedUserWaypoint then
                     C_SuperTrack.SetSuperTrackedUserWaypoint(true)
                 end
             end
-            if OpenWorldMap then OpenWorldMap(map) end
+            if canOpenMap and OpenWorldMap then OpenWorldMap(map) end
             local info = C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(map)
             local destination = info and info.name or ("Map %d"):format(map)
             if print then print(("Leveling Guide location: %s (%.1f, %.1f)"):format(destination, x * 100, y * 100)) end
@@ -1050,6 +1680,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         end)
         local pointer = CreateFrame("Frame", "LevelingGuidePointer", UIParent)
         pointer:SetSize(116, 84)
+        pointer:SetFrameStrata("FULLSCREEN_DIALOG")
         pointer:SetPoint(settings.arrowPoint or "CENTER", UIParent, settings.arrowRelative or "CENTER",
             settings.arrowX or 0, settings.arrowY or 180)
         pointer:SetMovable(true)
@@ -1113,10 +1744,19 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         local function showObjectives()
             local lines = {}
             local rows = {}
+            for _, action in ipairs(nearbyHandins) do
+                local title = "Turn in  " .. action.quest.title
+                lines[#lines + 1] = title
+                rows[#rows + 1] = {"|cffffd36a" .. title .. "|r", "", true}
+                if action.npc then
+                    lines[#lines + 1] = "  " .. action.npc
+                    rows[#rows + 1] = {action.npc, ""}
+                end
+            end
             for _, action in ipairs(trackedObjectives) do
                 local quest = action.quest
                 lines[#lines + 1] = quest.title
-                rows[#rows + 1] = {quest.title, "", true}
+                rows[#rows + 1] = {"|cffffd36a" .. quest.title .. "|r", "", true}
                 local objectives = C_QuestLog and C_QuestLog.GetQuestObjectives
                     and C_QuestLog.GetQuestObjectives(quest.id)
                 if not objectives and C_QuestLog and C_QuestLog.GetLogIndexForQuestID
@@ -1137,7 +1777,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 for row, objective in ipairs(objectives or {}) do
                     local text = objective.text
                     local relevant = not useLoop or (not objective.finished
-                        and (not action.objectiveIndex or action.objectiveIndex == (objective.index or row)))
+                        and (quest.id == 447 or not action.objectiveIndex or action.objectiveIndex == (objective.index or row)))
                     if text and text ~= "" and relevant then
                         local eta = collectionETA(quest.id, row, objective)
                         lines[#lines + 1] = "  " .. (objective.finished and "|cff65d991" or "") ..
@@ -1181,7 +1821,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                     if row.label.ClearAllPoints then row.label:ClearAllPoints(); row.count:ClearAllPoints() end
                     row.label:SetPoint("TOPLEFT", content, "TOPLEFT", inset, -y)
                     row.count:SetPoint("TOPRIGHT", content, "TOPRIGHT", 0, -y)
-                    row.label:SetText(item[1])
+                    row.label:SetText(item[3] and item[1] or "|cffd0d4da" .. item[1] .. "|r")
                     row.count:SetText(item[2])
                     row.label:Show()
                     row.count:Show()
@@ -1248,7 +1888,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             if issecretvalue and issecretvalue(speed) then return 7 end
             return type(speed) == "number" and speed or 7
         end
-        local function walkDirection(player, goal)
+        local function walkDirection(player, goal, plannedWalk)
             local routes = ns.routes
             local continent, x, y = routes.toWorld(player[1], player[2] * 100, player[3] * 100)
             local key = table.concat(goal, ":")
@@ -1267,18 +1907,31 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                     local ahead = dx * (point.X - before.X) + dy * (point.Y - before.Y) > 0
                     local movingAway = dx * (x - (walk.lastX or walk.x))
                         + dy * (y - (walk.lastY or walk.y)) > 0
-                    missedTurn = ahead and movingAway and separation(walk.x, walk.y) > 24
+                    missedTurn = ahead and movingAway and separation(walk.x, walk.y) > 22
+                end
+                if travelled >= 1 then
+                    walk.drift = (missedTurn or offset > 32) and (walk.drift or 0) + travelled or 0
                 end
                 walk.lastX, walk.lastY = x, y
             end
             if not walk or walk.key ~= key or walk.continent ~= continent
-                or (not walk.pending and (missedTurn or (offset and offset > 45 and separation(walk.x, walk.y) > 45)
+                or (not walk.pending and ((walk.drift or 0) >= 12
                     or not walk.path and separation(walk.x, walk.y) > 60)) then
                 local request = {key = key, continent = continent, x = x, y = y, index = 1, pending = true}
+                local initial = not walk or walk.key ~= key or walk.continent ~= continent
                 walk = request
-                local job = routes.find(player[1], player[2] * 100, player[3] * 100,
+                if initial and plannedWalk and samePoint(plannedWalk.to, goal) then
+                    local startMap, startX, startY = routes.toWorld(plannedWalk.from[1],
+                        plannedWalk.from[2] * 100, plannedWalk.from[3] * 100)
+                    if startMap == continent and separation(startX, startY) <= 35 then
+                        request.x, request.y = startX, startY
+                        request.path, request.pending = plannedWalk.path, false
+                    end
+                end
+                local job = request.pending and routes.find(player[1], player[2] * 100, player[3] * 100,
                     goal[1], goal[2] * 100, goal[3] * 100, {
-                    player = true, swim = false, detailed = true, tag = "LevelingGuideWalk", budgetMs = 2,
+                    player = true, swim = false, detailed = true, preferRoads = true,
+                    tag = "LevelingGuideWalk", budgetMs = 2,
                     callback = function(path)
                         request.path, request.pending = path, false
                     end,
@@ -1287,6 +1940,13 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             end
             if walk.pending then return nil, "Finding walking route…" end
             if not walk.path then return nil, "Walking route unavailable · see Map" end
+            local goalContinent, goalX, goalY = routes.toWorld(goal[1], goal[2] * 100, goal[3] * 100)
+            if walk.path.straightEnd and player[1] == goal[1] and goalContinent == continent then
+                local direct = separation(goalX, goalY)
+                if direct <= 180 and walk.path.yards > direct * 2 + 100 then
+                    return nil, "Destination nearby · see Map"
+                end
+            end
             local points = walk.path.pts
             if #points == 0 then return nil, "Walking route unavailable" end
             -- A queued search can finish after the player has already crossed
@@ -1305,9 +1965,15 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             end
             local speed = movementSpeed()
             local aimX, aimY = ns.walkAim(points, walk.index, remaining, x, y, speed)
-            return {y - aimY, x - aimX, remaining + (walk.path.rest[walk.index] or 0)}
+            local yards = remaining + (walk.path.rest[walk.index] or 0)
+            if walk.index <= 2 and point.m == player[1] and player[1] == goal[1] and goalContinent == continent
+                and ns.walkApproachUnreliable(walk.path, x, y, aimX, aimY, goalX, goalY, yards) then
+                if separation(walk.x, walk.y) > 25 then walk = nil end
+                return nil, "Destination nearby · see Map"
+            end
+            return {y - aimY, x - aimX, yards}
         end
-        local transfer, taxiRejectedGoal
+        local transfer, taxiRejectedGoal, flightInProgress
         checkTaxiOffer = function()
             if not transfer or not ns.transport or not ns.transport.taxiOffer then return end
             local player = position()
@@ -1354,7 +2020,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                     walkSpeed = math.max(7, movementSpeed()),
                     walkQuery = function(from, to, callback)
                         local job = routes.find(from[1], from[2] * 100, from[3] * 100,
-                            to[1], to[2] * 100, to[3] * 100, {swim = false, player = true,
+                            to[1], to[2] * 100, to[3] * 100, {swim = false, player = true, preferRoads = true, detailed = true,
                                 tag = "LevelingGuideTransport", budgetMs = 2, callback = callback})
                         if not job then callback(nil) end
                     end,
@@ -1363,6 +2029,13 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                     for _, leg in ipairs(result.legs or {}) do
                         if leg.mode ~= "walk" then
                             request.leg, request.seconds = leg, result.seconds
+                            request.approach, request.approachIndex = {}, 1
+                            for _, approach in ipairs(result.legs) do
+                                if approach == leg then break end
+                                if approach.mode == "walk" and approach.path then
+                                    request.approach[#request.approach + 1] = approach
+                                end
+                            end
                             break
                         end
                     end
@@ -1375,8 +2048,15 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 end
                 return goal
             end
-            if UnitOnTaxi and UnitOnTaxi("player") then return leg.to, "In flight · " .. leg.name end
+            local approach = transfer.approach[transfer.approachIndex]
+            while approach and worldDistance(player, approach.to) <= 15 do
+                transfer.approachIndex = transfer.approachIndex + 1
+                approach = transfer.approach[transfer.approachIndex]
+            end
             local remaining = worldDistance(player, leg.from)
+            if remaining > 55 and approach and not samePoint(approach.to, leg.from) then
+                return approach.to, nil, transfer.seconds, approach
+            end
             if remaining <= 55 then
                 transfer.atBoarding = GetTime and GetTime() or 0
                 local action = leg.mode == "taxi" and "" or "Take "
@@ -1391,21 +2071,41 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 transfer = nil
                 return goal
             end
-            return leg.from, nil, transfer.seconds
+            return leg.from, nil, transfer.seconds, approach
         end
+        local previousObjectiveGoal, bearingGoal
         local function computeNavigation()
             arrow:Hide()
             distance:SetText("")
             travelPin = nil
+            if insideDungeon() then
+                ns.playTrace:navigation("instance")
+                setTracking(nil)
+                return
+            end
+            local onTaxi = UnitOnTaxi and UnitOnTaxi("player")
+            if not (issecretvalue and issecretvalue(onTaxi)) and onTaxi then
+                ns.playTrace:navigation("in flight", transfer and transfer.leg)
+                flightInProgress = true
+                distance:SetText("In flight")
+                return
+            end
             local player = position()
+            if flightInProgress and player and not (issecretvalue and issecretvalue(onTaxi)) then
+                flightInProgress = nil
+                if transfer and transfer.handle then transfer.handle.cancel() end
+                transfer, walk = nil, nil
+                if ns.routes and ns.routes.cancel then ns.routes.cancel("LevelingGuideTransport") end
+            end
             local nearby, seen = {}, {}
-            local objectiveGoal, objectiveDistance
+            local objectiveGoal, objectiveDistance, retainedDistance
             if player then
                 local width, height
                 if C_Map.GetMapWorldSize then width, height = C_Map.GetMapWorldSize(player[1]) end
                 local measured = width and height and width > 0 and height > 0
                 local function add(action)
                     local id, point = action.quest.id, action.point
+                    if objectiveDungeon(id) then return end
                     local actionKey = useLoop and action.key or id
                     if seen[actionKey] then return end
                     local data = ns.questActions[id]
@@ -1436,6 +2136,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                                 local dx, dy = candidate[2] - player[2], candidate[3] - player[3]
                                 local distance = (dx * (measured and width or 1000))^2
                                     + (dy * (measured and height or 1000))^2
+                                if samePoint(candidate, previousObjectiveGoal) then retainedDistance = distance end
                                 if not objectiveDistance or distance < objectiveDistance then
                                     objectiveGoal, objectiveDistance = candidate, distance
                                 end
@@ -1451,8 +2152,11 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 if useLoop then
                     -- Work already within reach interrupts navigation without
                     -- changing the committed walking itinerary.
-                    for _, action in ipairs(localWork) do add(action) end
-                else
+                    if db.routeTestMode ~= "a" then
+                        for _, action in ipairs(localWork) do add(action) end
+                    end
+                elseif db.routeTestMode ~= "a" and not (steps[current]
+                    and (steps[current].dungeon or steps[current].regionalMap)) then
                     for _, action in ipairs(loggedObjectives) do add(action) end
                 end
             end
@@ -1461,50 +2165,77 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             trackedObjectives = nearby
             local tracking = #ids > 0
             setTracking(tracking and table.concat(ids, ",") or nil)
+            if objectiveDistance and retainedDistance
+                and math.sqrt(retainedDistance) <= math.sqrt(objectiveDistance) + 20 then
+                objectiveGoal, objectiveDistance = previousObjectiveGoal, retainedDistance
+            end
+            previousObjectiveGoal = objectiveGoal
             local destination = tracking and objectiveGoal or not tracking and activePin
+            if needsUndercityElevator(player, destination) then
+                ns.playTrace:navigation("elevator")
+                walk = nil
+                distance:SetText("Take the Undercity elevators")
+                return
+            end
             if tracking then
                 travelPin = objectiveGoal
                 if not objectiveGoal or objectiveDistance <= 8^2 then
+                    ns.playTrace:navigation("at objective")
                     distance:SetText(expanded and "Tracking objectives" or "")
                     return
                 end
             end
-            if not destination then return end
+            if not destination then ns.playTrace:navigation("idle"); return end
             local map = destination[1]
             if player and ns.routes and IsInInstance then
-                local goal, travelMessage, seconds = destination
-                if not tracking and not IsInInstance() then goal, travelMessage, seconds = transportTarget(player, destination) end
+                local goal, travelMessage, seconds, approach = destination
+                if not tracking and not IsInInstance() then
+                    goal, travelMessage, seconds, approach = transportTarget(player, destination)
+                end
                 travelPin = goal
-                if travelMessage then distance:SetText(travelMessage); return end
+                if travelMessage then
+                    ns.playTrace:navigation(travelMessage, transfer and transfer.leg)
+                    distance:SetText(travelMessage)
+                    return
+                end
                 if ns.transport then
                     local fromContinent = ns.routes.toWorld(player[1], player[2] * 100, player[3] * 100)
                     local toContinent = ns.routes.toWorld(goal[1], goal[2] * 100, goal[3] * 100)
                     if fromContinent and toContinent and fromContinent ~= toContinent then
+                        ns.playTrace:navigation("manual travel")
                         distance:SetText("Travel manually · see Route")
                         return
                     end
                 end
-                local nextLeg, message = walkDirection(player, goal)
+                local nextLeg, message = walkDirection(player, goal, approach)
                 if not nextLeg and (not tracking or message ~= "Walking route unavailable · see Map") then
+                    ns.playTrace:navigation(message or "no walking route", seconds and transfer and transfer.leg)
                     distance:SetText(message)
                     return
                 end
                 if nextLeg then
+                    ns.playTrace:navigation(tracking and "objective" or seconds and "transport approach" or "walk",
+                        seconds and transfer and transfer.leg)
                     local facing = GetPlayerFacing and GetPlayerFacing()
-                    distance:SetText(seconds and ("Transport · ~%d min"):format(math.ceil(seconds / 60))
+                    local taxiNode = seconds and transfer and transfer.leg and transfer.leg.fromTaxi
+                    local taxiData = taxiNode and ns.transportData and ns.transportData.nodes[taxiNode]
+                    distance:SetText(taxiData and ("Flight master · %s"):format(taxiData[9])
+                        or seconds and ("Transport · ~%d min"):format(math.ceil(seconds / 60))
                         or ("%d yd walk"):format(math.floor(nextLeg[3] + 0.5)))
                     if facing and not settings.hideArrow then
                         local bearing = math.atan2(-nextLeg[1], -nextLeg[2])
                         local now = GetTime and GetTime()
-                        if previousBearing and now and lastBearingTime and now - lastBearingTime < 0.4 then
+                        if previousBearing and samePoint(bearingGoal, goal)
+                            and now and lastBearingTime and now - lastBearingTime < 0.4 then
                             local delta = (bearing - previousBearing + math.pi) % (2 * math.pi) - math.pi
                             bearing = previousBearing + delta * 0.58
                         end
                         previousBearing, lastBearingTime = bearing, now
+                        bearingGoal = goal
                         arrow:SetRotation(bearing - facing)
                         arrow:Show()
                         pointerDistance:SetText(("%d yd"):format(math.floor(nextLeg[3] + 0.5)))
-                        return true, seconds ~= nil
+                        return true
                     end
                     return
                 end
@@ -1514,10 +2245,12 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 if not player and transfer and transfer.leg and transfer.atBoarding
                     and samePoint(transfer.goal, activePin) then
                     travelPin = transfer.leg.to
+                    ns.playTrace:navigation("in transit", transfer.leg)
                     distance:SetText("Traveling · " .. transfer.leg.name)
                     return
                 end
                 local info = C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(map)
+                ns.playTrace:navigation("different map or position unavailable")
                 distance:SetText(info and info.name or "See Details for travel")
                 return
             end
@@ -1528,10 +2261,12 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             local dy = (destination[3] - player[3]) * (measured and height or 1)
             local yards = measured and math.sqrt(dx * dx + dy * dy)
             if (yards and yards < 5) or (not yards and dx == 0 and dy == 0) then
+                ns.playTrace:navigation("at destination")
                 distance:SetText("At destination")
                 return
             end
             local facing = GetPlayerFacing and GetPlayerFacing()
+            ns.playTrace:navigation(tracking and "objective direct" or "destination direct")
             if yards then distance:SetText((tracking and "%d yd direct" or "%d yd away"):format(math.floor(yards + 0.5))) end
             if facing and not settings.hideArrow then
                 arrow:SetRotation(math.atan2(-dx, -dy) - facing)
@@ -1541,9 +2276,8 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             end
         end
         local function navigate()
-            local steering, showTravel = computeNavigation()
+            local steering = computeNavigation()
             pinButton:SetEnabled(not not (travelPin or not trackingQuest and activePin))
-            if steering and not showTravel then distance:Hide() else distance:Show() end
             if steering and not pointer:IsShown() then
                 pointer:Show()
             elseif not steering and pointer:IsShown() then
@@ -1562,7 +2296,9 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 elapsedSincePace = 0
                 updatePace()
                 if trackingQuest then showObjectives() end
-                if loop or activePin and not trackingQuest then
+                if insideDungeon() ~= showingDungeon then
+                    refreshGuide(true)
+                elseif loop or activePin and not trackingQuest then
                     local here = position()
                     local last = lastRoutePosition
                     if here and (not last or here[1] ~= last[1]
@@ -1587,6 +2323,29 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                     expanded = settings.layout == "route"
                     applyLayout()
                     frame:Show()
+                end,
+                dungeonOptions = function()
+                    local dungeon = steps[current]
+                    if not (dungeon and dungeon.dungeon) or insideDungeon() then return end
+                    local prepared, _, pending = dungeonPlan(dungeon, position())
+                    return true, #prepared > 0 and next(pending) ~= nil and runCurrentDungeon ~= dungeon.id
+                end,
+                runDungeon = function()
+                    runCurrentDungeon = steps[current].id
+                    refreshGuide()
+                end,
+                deferDungeon = deferDungeon,
+                routeMode = function() return db.routeTestMode end,
+                setRouteMode = function(mode) experiment.setMode(mode) end,
+                nearbyOption = function() return experiment.nearbyOption() end,
+                chooseNearby = function() experiment.chooseNearby() end,
+                traceEnabled = function() return ns.playTrace:enabled() end,
+                toggleTrace = function() experiment.toggleTrace() end,
+                addTraceNote = function() experiment.quickNote() end,
+                showTrace = function() ns.playTrace:show() end,
+                toggleDungeonReminders = function()
+                    settings.dungeonReminders = not settings.dungeonReminders
+                    refreshGuide()
                 end,
                 resume = function() resumeFromQuests(true) end,
                 toggleTransport = function()
@@ -1621,16 +2380,19 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
                 end
             end
         end
+        local resizingTracker
         fitSlim = function()
             if expanded or not frame.GetWidth or not frame.GetHeight then return end
-            local chrome = trackingQuest and 112 or 143
+            local chrome = 143
             local maxHeight = math.max(160, settings.slimHeight or 280)
             local wanted = math.min(maxHeight, math.max(132, math.ceil(chrome + heading:GetStringHeight()
                 + (stackHeight or detail:GetStringHeight()) + questStatus:GetStringHeight())))
-            if math.abs(frame:GetHeight() - wanted) >= 1 then frame:SetSize(frame:GetWidth(), wanted) end
+            if not resizingTracker and not settings.slimManualSize and math.abs(frame:GetHeight() - wanted) >= 1 then
+                frame:SetSize(frame:GetWidth(), wanted)
+            end
             if scroll.ClearAllPoints then scroll:ClearAllPoints() end
             scroll:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -5)
-            scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, trackingQuest and 41 or 74)
+            scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, 74)
 
         end
         applyLayout = function()
@@ -1656,13 +2418,19 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         end
         if frame.SetResizable and frame.StartSizing then
             frame:SetResizable(true)
-            local grip = CreateFrame("Button", nil, frame)
+            local grip = CreateFrame("Button", "LevelingGuideResizeGrip", frame)
             grip:SetSize(22, 22)
             grip:SetPoint("BOTTOMRIGHT", -2, 2)
             grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
-            grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
+            grip:SetScript("OnMouseDown", function()
+                resizingTracker = true
+                frame:StartSizing("BOTTOMRIGHT")
+            end)
             grip:SetScript("OnMouseUp", function()
+                if not resizingTracker then return end
                 frame:StopMovingOrSizing()
+                resizingTracker = false
+                if not expanded then settings.slimManualSize = true end
                 local mode = expanded and "route" or "slim"
                 settings[mode .. "Width"], settings[mode .. "Height"] = frame:GetSize()
                 fitSlim()
@@ -1675,13 +2443,18 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
     frame:SetScript("OnShow", refreshGuide)
     if applyLayout then applyLayout() else refreshGuide() end
     self:RegisterEvent("QUEST_LOG_UPDATE")
+    self:RegisterEvent("QUEST_TURNED_IN")
     self:RegisterEvent("GOSSIP_SHOW")
     self:RegisterEvent("GOSSIP_CLOSED")
     self:RegisterEvent("UPDATE_FACTION")
+    self:RegisterEvent("SKILL_LINES_CHANGED")
     self:RegisterEvent("PLAYER_LEVEL_UP")
     self:RegisterEvent("PLAYER_XP_UPDATE")
     self:RegisterEvent("BAG_UPDATE_DELAYED")
     self:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+    self:RegisterEvent("ZONE_CHANGED")
+    self:RegisterEvent("ZONE_CHANGED_INDOORS")
+    self:RegisterEvent("PLAYER_ENTERING_WORLD")
     if checkTaxiOffer then self:RegisterEvent("TAXIMAP_OPENED") end
     if needsInitialStep or needsCatchUp then
         local provisional = cursor
@@ -1705,10 +2478,10 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
     SLASH_LEVELINGGUIDE1 = "/levelingguide"
     SLASH_LEVELINGGUIDE2 = "/skyguide"
     SLASH_LEVELINGGUIDE3 = "/skyborneguide"
-    local function switchPreference(preferForever)
+    local function switchRoute(preferForever, mode)
         local oldSteps, oldCurrent = steps, current
         local oldReturn = tonumber(db.returnStep)
-        local newSteps = ns.routeFor and ns.routeFor(characterRace, characterFaction, preferForever) or oldSteps
+        local newSteps = ns.routeFor and ns.routeFor(characterRace, characterFaction, preferForever, mode) or oldSteps
         if type(newSteps) ~= "table" then return end
         if newSteps ~= oldSteps then
             cursor = translateCursor(oldSteps, newSteps, cursor) or 1
@@ -1721,17 +2494,88 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
             end
             steps, ns.steps = newSteps, newSteps
             db.currentStep = cursor
-            db.preferForever = preferForever
-            db.routeVersion = 1
-            refreshGuide()
-        else
-            db.preferForever = preferForever
+        end
+        if db.routeTestMode ~= mode or newSteps ~= oldSteps then
+            invalidateLoop()
+            loop = nil
+            displayedStep = nil
+        end
+        if db.routeTestMode ~= mode then ns.playTrace:record("MODE", db.routeTestMode .. " -> " .. mode) end
+        if db.preferForever ~= preferForever then
+            ns.playTrace:record("FOREVER_CONTENT", preferForever and "on" or "off")
+        end
+        db.preferForever, db.routeTestMode, db.routeVersion = preferForever, mode, 1
+        refreshGuide(false, true)
+    end
+    function experiment.setMode(mode)
+        if db.routeTestMode ~= mode then switchRoute(db.preferForever, mode) end
+        if mode == "b" and characterFaction == "Alliance" and characterRace ~= 1 and print then
+            print("Leveling Guide B replaces the Wetlands stop only for Alliance Humans. This character uses the original itinerary.")
         end
     end
+    function experiment.nearbyOption()
+        if db.routeTestMode ~= "a" or not loop or loop.step ~= steps[current] or loop.positionMissing then return end
+        if loop.detour then return "Return to pinned stop" end
+        if loop.nearby then return "Do nearby work" end
+    end
+    function experiment.chooseNearby()
+        if not experiment.nearbyOption() then return end
+        if loop.detour then
+            ns.playTrace:record("DETOUR_RETURN", "action=" .. loop.detour)
+            loop.detour = nil
+        else
+            ns.playTrace:record("DETOUR_START", "quest=" .. loop.nearby.quest.id)
+            loop.detour = loop.nearby.key
+        end
+        refreshGuide()
+    end
+    function experiment.toggleTrace(enabled)
+        if enabled == nil then enabled = not ns.playTrace:enabled() end
+        ns.playTrace:setEnabled(enabled)
+        if enabled then refreshGuide() end
+        if print then print("Leveling Guide trace " .. (enabled and "recording" or "stopped") .. ".") end
+    end
+    function experiment.logNote(note)
+        local id = ns.playTrace:addNote(note, steps[current], position(), playerLevel())
+        if id then
+            if guideUI then guideUI:confirmNote() end
+            if print then print("Leveling Guide · Note logged (#" .. id .. ").") end
+        end
+        return id
+    end
+    function experiment.quickNote(message)
+        if type(message) == "string" and message:find("%S") then
+            if not experiment.logNote(message) and print then print("Leveling Guide · Enter a note first.") end
+        else
+            ns.playTrace:showNote(experiment.logNote)
+        end
+    end
+    SLASH_LEVELINGGUIDENOTE1 = "/lgn"
+    SlashCmdList.LEVELINGGUIDENOTE = function(message) experiment.quickNote(message) end
     SlashCmdList.LEVELINGGUIDE = function(message)
         local verb = type(message) == "string" and message:lower():match("^%s*(%a+)%s*$")
         if verb == "settings" and guideUI then guideUI:toggleOptions(); return end
         if verb == "resume" then resumeFromQuests(true); return end
+        if verb == "nearby" then experiment.chooseNearby(); return end
+        if verb == "trace" then ns.playTrace:show(); return end
+        local traceVerb, note
+        if type(message) == "string" then
+            traceVerb = message:lower():match("^%s*trace%s+(%a+)")
+            note = message:match("^%s*%a+%s+%a+%s+(.-)%s*$")
+        end
+        if traceVerb == "show" then ns.playTrace:show(); return end
+        if traceVerb == "start" or traceVerb == "stop" then
+            experiment.toggleTrace(traceVerb == "start")
+            return
+        elseif traceVerb == "note" then
+            experiment.quickNote(note)
+            return
+        end
+        local routeMode = type(message) == "string" and message:lower():match("^%s*mode%s+(%a+)%s*$")
+        if routeMode == "a" or routeMode == "b" or routeMode == "current" then
+            experiment.setMode(routeMode)
+            return
+        end
         if toggleArrow and type(message) == "string" and message:lower():match("^%s*arrow%s*$") then
             toggleArrow()
             return
@@ -1759,7 +2603,7 @@ events:SetScript("OnEvent", function(self, event, loadedAddon)
         end
         local command = type(message) == "string" and message:lower():match("^%s*forever%s+(%a+)%s*$")
         if command == "on" or command == "off" then
-            switchPreference(command == "on")
+            switchRoute(command == "on", db.routeTestMode)
             if print then print("Leveling Guide Forever content " .. command .. ".") end
             return
         end

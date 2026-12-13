@@ -20,7 +20,7 @@ EXPECTED = {
     **{f"{ADDON}/{name}.lua": ROOT / ADDON / f"{name}.lua"
        for name in ("Starts", "Alliance", "ForeverZones", "ForeverQuests", "Preference", "Routes", "QuestActionsData", "QuestActions",
                     "RouteMaps", "Routes_0", "Routes_1", "Routes_2991", "WalkGraph", "QuestEvidence", "QuestLoop",
-                    "TransportData", "Transport", "CatchUp", "GuideUI")},
+                    "TransportData", "Transport", "CatchUp", "Trace", "GuideUI")},
     f"{ADDON}/README.md": ROOT / ADDON / "README.md",
     **{f"{ADDON}/{name}": ROOT / ADDON / name for name in ("ForeverDB-NOTICE.txt", "ForeverDB-LICENSE.txt")},
     f"{ADDON}/LICENSE": ROOT / "LICENSE",

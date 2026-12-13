@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: Leveling Guide
 ## Notes: Solo leveling and optional dungeon quests for both factions.
-## Version: 0.7.12
+## Version: 0.7.46
 ## X-License: GPL-3.0-or-later
 ## SavedVariablesPerCharacter: LevelingGuideDB, SkyborneGuideDB
 
@@ -24,5 +24,6 @@ TransportData.lua
 Transport.lua
 QuestLoop.lua
 CatchUp.lua
+Trace.lua
 GuideUI.lua
 Core.lua

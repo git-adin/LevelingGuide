@@ -1,4 +1,12 @@
 -- Race onboarding routes based on the installed ForeverDB quest data.
+
+local durotarCoastalCircuit = {
+    map = 1411, bounds = {0.60, 0.76, 0.42, 0.91},
+    objectives = {808, 815, 817, 825, 826, 97223, 97225},
+    alongTheWay = 818,
+    returnObjective = 786,
+    returnBounds = {0.45, 0.76, 0.74, 0.91},
+}
 local _, ns = ...
 
 -- Both Skyborne races share the island steps in Route.lua.
@@ -16,10 +24,17 @@ ns.starts = {
     [2] = {
         { id = "valley_trials", level = 1, title = "Valley of Trials",
           text = "Report to Gornek and follow the nearby training quests. Clear the scorpids and boars around the valley before taking the road east toward Razor Hill.",
-          quests = { { id = 4641, title = "Your Place in the World" }, { id = 788, title = "Cutting Teeth" }, { id = 789, title = "Sting of the Scorpid" }, { id = 790, title = "Sarkoth" } } },
-        { id = "durotar_hubs", level = 5, title = "Razor Hill and Sen'jin Village",
+          quests = { { id = 4641, title = "Your Place in the World" }, { id = 788, title = "Cutting Teeth" }, { id = 789, title = "Sting of the Scorpid" }, { id = 790, title = "Sarkoth", enRouteQuest = 788 },
+              { id = 804, title = "Sarkoth", deliver = true, optional = true, hubHandoff = true },
+              { id = 98576, title = "Glyphic Parchment", classID = 8, deliver = true, optional = true } } },
+        { id = "durotar_hubs", level = 5, fieldCircuit = durotarCoastalCircuit, title = "Razor Hill and Sen'jin Village",
           text = "Use Razor Hill and Sen'jin Village for the Durotar quest loops. Clear the local peons, pirates and troll objectives, returning to each hub for turn-ins. At the end of the zone, travel north to Orgrimmar for the next Horde route and Ragefire Chasm preparations.",
-          quests = { { id = 5441, title = "Lazy Peons" }, { id = 6394, title = "Thazz'ril's Pick" }, { id = 784, title = "Vanquish the Betrayers" }, { id = 808, title = "Minshina's Skull" }, { id = 823, title = "Report to Orgnil" }, { id = 815, title = "Break a Few Eggs" } } },
+          quests = { { id = 805, title = "Report to Sen'jin Village", minLevel = 5, deliver = true, optional = true, preferred = true },
+                     { id = 96652, title = "The Adventurer", minLevel = 5, deliver = true, optional = true },
+                     { id = 5441, title = "Lazy Peons" }, { id = 6394, title = "Thazz'ril's Pick" }, { id = 784, title = "Vanquish the Betrayers", unlockNearby = 825 },
+                     { id = 825, title = "From The Wreckage....", minLevel = 7, optional = true, hubHandoff = true },
+                     { id = 99048, title = "A Missing Hand", minLevel = 8, deliver = true, optional = true },
+                     { id = 830, title = "The Admiral's Orders", deliver = true, optional = true, acceptedOnly = true }, { id = 808, title = "Minshina's Skull" }, { id = 823, title = "Report to Orgnil" }, { id = 815, title = "Break a Few Eggs" } } },
     },
     [3] = {
         { id = "coldridge", level = 1, title = "Coldridge Valley",
@@ -64,10 +79,15 @@ ns.starts = {
     [8] = {
         { id = "valley_trials", level = 1, title = "Valley of Trials",
           text = "Trolls share the Durotar opening with orcs. Follow the training quests through the Valley of Trials, then use Sen'jin Village and Razor Hill as the next hubs.",
-          quests = { { id = 4641, title = "Your Place in the World" }, { id = 788, title = "Cutting Teeth" }, { id = 789, title = "Sting of the Scorpid" }, { id = 790, title = "Sarkoth" } } },
-        { id = "durotar_hubs", level = 5, title = "Sen'jin Village and Razor Hill",
+          quests = { { id = 4641, title = "Your Place in the World" }, { id = 788, title = "Cutting Teeth" }, { id = 789, title = "Sting of the Scorpid" }, { id = 790, title = "Sarkoth", enRouteQuest = 788 },
+              { id = 804, title = "Sarkoth", deliver = true, optional = true, hubHandoff = true },
+              { id = 98576, title = "Glyphic Parchment", classID = 8, deliver = true, optional = true } } },
+        { id = "durotar_hubs", level = 5, fieldCircuit = durotarCoastalCircuit, title = "Sen'jin Village and Razor Hill",
           text = "Work the local troll, pirate and supply quests from Sen'jin Village and Razor Hill. At the end of the zone, travel north to Orgrimmar for the next Horde route and Ragefire Chasm preparations.",
-          quests = { { id = 808, title = "Minshina's Skull" }, { id = 823, title = "Report to Orgnil" }, { id = 815, title = "Break a Few Eggs" }, { id = 784, title = "Vanquish the Betrayers" } } },
+          quests = { { id = 808, title = "Minshina's Skull" }, { id = 823, title = "Report to Orgnil" }, { id = 815, title = "Break a Few Eggs" }, { id = 784, title = "Vanquish the Betrayers", unlockNearby = 825 },
+                     { id = 825, title = "From The Wreckage....", minLevel = 7, optional = true, hubHandoff = true },
+                     { id = 99048, title = "A Missing Hand", minLevel = 8, deliver = true, optional = true },
+                     { id = 830, title = "The Admiral's Orders", deliver = true, optional = true, acceptedOnly = true } } },
     },
 }
 

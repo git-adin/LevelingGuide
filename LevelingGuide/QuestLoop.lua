@@ -56,7 +56,7 @@ end
 
 -- walkQuery owns the graph profile and its 2 ms search slice. The caller owns cancellation
 -- and generation checks. The callback is always called once, with nil if planning is unavailable.
-function ns.questLoop(player, anchor, actions, walkQuery, onReady)
+function ns.questLoop(player, anchor, actions, walkQuery, onReady, allowAlongside)
   local routes = ns.routes
   local cache, worldCache, requests = {}, {}, 0
   local function world(point)
@@ -108,7 +108,7 @@ function ns.questLoop(player, anchor, actions, walkQuery, onReady)
     end
     if not walkable(baseline) or start.cont ~= finish.cont then return nil end
 
-    local candidates, seen, atPosition = {}, {}, {}
+    local candidates, seen, atPosition, alongside = {}, {}, {}, {}
     if anchor.key then seen[anchor.key] = true end
     for _, action in ipairs(actions or {}) do
       if type(action.key) == "string" and not seen[action.key] then
@@ -126,7 +126,17 @@ function ns.questLoop(player, anchor, actions, walkQuery, onReady)
           if #choices == 2 then break end
           add(point)
         end
-        if #choices > 0 then
+        local canWorkAlongside = allowAlongside and anchor.status == "pickup"
+          and action.status == "objective" and action.multiCount and action.trackable
+        if canWorkAlongside then
+          for _, position in ipairs(choices) do
+            if position.point[1] == player[1] and corridorDistance(position, baseline) <= 110 then
+              alongside[action.key] = true
+              break
+            end
+          end
+        end
+        if #choices > 0 and not alongside[action.key] then
           candidates[#candidates + 1] = { action = action, choices = choices }
           for _, position in ipairs(choices) do
             local group = atPosition[position.id] or {}
@@ -233,6 +243,7 @@ function ns.questLoop(player, anchor, actions, walkQuery, onReady)
         selected[#selected + 1] = selectedAction(anchor, entry.position.point, stop)
       end
     end
+    if next(alongside) then selected.alongside = alongside end
     return selected
   end
 
