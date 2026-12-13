@@ -123,7 +123,7 @@ ns.foreverQuests = {
         { id = 98576, title = "Glyphic Parchment", level = 1, side = "h", classes = 128, prev = 788 },
         { id = 97279, title = "Wayward Weapons", level = 2, side = "h", minLevel = 1, prev = 4641 },
         { id = 96604, title = "The Great Outdoors", level = 6, side = "h", races = 690, prev = 96652 },
-        { id = 96652, title = "The Adventurer", level = 6, side = "h", minLevel = 4 },
+        { id = 96652, title = "The Adventurer", level = 6, side = "h", minLevel = 5 },
         { id = 96655, title = "Camping 101: Cooking", level = 6, side = "h", minLevel = 4, races = 690, prev = 96604 },
         { id = 96821, title = "Legging It", level = 6, side = "h", minLevel = 1 },
         { id = 96825, title = "This Fruit Could Bite Back", level = 6, side = "h", minLevel = 3 },

@@ -447,13 +447,14 @@ local function params(opts)
   if o.mode == "off" and o.safety == "balanced" then o.safety = "shortest" end
   if opts.swim ~= nil then o.swim = opts.swim and true or false else o.swim = R.setting("routeSwim") and true or false end
   o.detailed = opts.detailed == true
+  o.preferRoads = opts.preferRoads == true
   return o
 end
 R.params = params
 
 -- Per-profile multipliers and tiers for these parameters (rebuilt only when they change), and per-flag multipliers
 local function prepare(G, o)
-  local key = o.level .. o.side .. o.mode .. o.margin .. (o.swim and "s" or "-")
+  local key = o.level .. o.side .. o.mode .. o.margin .. (o.swim and "s" or "-") .. (o.preferRoads and "r" or "-")
   if G.dkey == key then return end
   G.dkey = key
   local dm, dt, dw, mult = G.dm, G.dt, G.dw, DMULT[o.mode]
@@ -467,7 +468,8 @@ local function prepare(G, o)
   local fm = {}
   for f = 0, 63 do
     local x = 1
-    if hasBit(f, E_ROAD) then x = x * 0.9 end
+    if hasBit(f, E_ROAD) then x = x * 0.9
+    elseif o.preferRoads then x = x * 1.75 end
     if hasBit(f, E_WATER) then x = x * (o.swim and 1.5 or 6) end
     if hasBit(f, E_DEEP) then x = x * 1.5 end
     if hasBit(f, E_STEEP) then x = x * 1.3 end
@@ -700,6 +702,7 @@ local function buildPath(G, req, nodes, cost, o, straightEnd)
       a.t = G.dt[dg] or 0
       a.dg = dg
       a.w = hasBit(fl, E_WATER) or nil
+      a.road = hasBit(fl, E_ROAD) or nil
       a.link = link
     else
       a.t = 0
@@ -712,7 +715,7 @@ local function buildPath(G, req, nodes, cost, o, straightEnd)
     local p, q, r = pts[#pts], raw[i], raw[i + 1]
     local keep = true
     if not o.detailed and p.n and r.n and q.n and not q.link and not p.link
-        and p.w == q.w and p.t == q.t and p.dg == q.dg then
+        and p.w == q.w and p.road == q.road and p.t == q.t and p.dg == q.dg then
       local dx, dy = r.X - p.X, r.Y - p.Y
       local L = sqrt(dx * dx + dy * dy)
       if L > 0 then
@@ -830,6 +833,26 @@ local function search(G, req, o, y, ctx)
   local nodes, cost = astar(G, s, g, o, y, ctx)
   if not nodes then return nil, cost end
   local path = buildPath(G, req, nodes, cost, o, straightEnd)
+  local dx, dy = req.gX - req.X1, req.gY - req.Y1
+  local direct = sqrt(dx * dx + dy * dy)
+  if o.detailed and path and not req.link and not straightEnd and path.yards > direct * 1.35 then
+    local first = path.pts[2]
+    local approach = first and sqrt((first.X - req.X1)^2 + (first.Y - req.Y1)^2)
+    if first and (first.X - req.X1) * dx + (first.Y - req.Y1) * dy < 0.25 * direct * approach then
+      local alternative = R.nearestNode(G, req.X1, req.Y1, CFG.snapStart, function(i)
+        return i ~= s and not hasBit(R.flagsOf(G, i), N_WATER)
+          and (G.X[i] - req.X1) * dx + (G.Y[i] - req.Y1) * dy
+            > 0.35 * direct * sqrt((G.X[i] - req.X1)^2 + (G.Y[i] - req.Y1)^2)
+      end)
+      if alternative then
+        local nextNodes, nextCost = astar(G, alternative, g, o, y, ctx)
+        local nextPath = nextNodes and buildPath(G, req, nextNodes, nextCost, o, false)
+        if nextPath and nextPath.tier <= path.tier and nextPath.yards + 40 < path.yards then
+          s, path = alternative, nextPath
+        end
+      end
+    end
+  end
   if o.safety ~= "balanced" or o.mode == "off" or not path then return path end
   -- Balanced: the safe way is kept unless it's more than SAFETY_RATIO times the shortest walk. The straight line is
   -- never longer than the shortest walk, so a safe way within the ratio of it needs no second search.

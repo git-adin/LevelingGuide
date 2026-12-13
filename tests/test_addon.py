@@ -39,18 +39,33 @@ def new_addon(level=1, completed=None, with_optional_apis=True, saved_step=None,
             function o:SetText(value) self.text = value end
             return o
         end
-        function CreateFrame(_, name)
-            local f = {name=name, shown=true}
+        function CreateFrame(_, name, parent)
+            local f = {name=name, shown=true, parent=parent}
             function f:RegisterEvent(event) events[event] = self end
             function f:UnregisterEvent(event) events[event] = nil end
             function f:SetScript(key, callback) self[key] = callback end
             function f:SetSize(width, height) self.width, self.height = width, height end
             function f:GetWidth() return self.width end
+            function f:GetSize() return self.width, self.height end
+            function f:SetResizable() end
+            function f:StartSizing() end
+            function f:SetNormalTexture() end
             function f:GetHeight() return self.height end
             function f:SetHeight() end
             function f:SetPoint() end
             function f:ClearAllPoints() end
             function f:SetFrameStrata() end
+            function f:SetClampedToScreen() end
+            function f:SetMultiLine() end
+            function f:SetAutoFocus() end
+            function f:SetFontObject() end
+            function f:SetMaxLetters() end
+            function f:SetCursorPosition() end
+            function f:SetVerticalScroll() end
+            function f:SetFocus() self.focused = true end
+            function f:ClearFocus() self.focused = false end
+            function f:HighlightText() end
+            function f:SetWidth(width) self.width = width end
             function f:SetMovable() end
             function f:EnableMouse() end
             function f:RegisterForDrag() end
@@ -61,11 +76,16 @@ def new_addon(level=1, completed=None, with_optional_apis=True, saved_step=None,
             function f:SetEnabled(value) self.enabled = value end
             function f:SetShown(value) self.shown = value end
             function f:SetText(value) self.text = value end
+            function f:GetText() return self.text end
             function f:Hide() self.shown=false; if self.OnHide then self:OnHide() end end
             function f:Show() self.shown=true; if self.OnShow then self:OnShow() end end
             function f:IsShown() return self.shown end
             function f:StartMoving() end
             function f:StopMovingOrSizing() end
+            if parent and parent.name == "LevelingGuideOptions" then
+                parent.buttons = parent.buttons or {}
+                table.insert(parent.buttons, f)
+            end
             frames[name or ("frame" .. tostring(#frames+1))] = f
             return f
         end
@@ -148,6 +168,671 @@ def new_addon(level=1, completed=None, with_optional_apis=True, saved_step=None,
 
 
 class AddonTests(unittest.TestCase):
+    def test_compact_resize_survives_refresh_and_reload(self):
+        lua, ns = new_addon(use_actual_route=True, level=20)
+        grip = lua.globals().frames.LevelingGuideResizeGrip
+        grip.OnMouseDown(grip)
+        ns.frame.SetSize(ns.frame, 360, 310)
+        lua.globals().Fire("QUEST_LOG_UPDATE")
+        self.assertEqual(ns.frame.GetSize(ns.frame), (360, 310))
+        grip.OnMouseUp(grip)
+        lua.globals().Fire("QUEST_LOG_UPDATE")
+        self.assertEqual(ns.frame.GetSize(ns.frame), (360, 310))
+        _, reloaded = new_addon(use_actual_route=True, level=20,
+                                saved_state={"trackerUI": dict(ns.db.trackerUI)})
+        self.assertEqual(reloaded.frame.GetSize(reloaded.frame), (360, 310))
+
+    def test_orc_picks_up_sarkoth_while_tracking_boar_progress(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=1, completed=[4641],
+                            saved_state={"currentStep": 1, "initialized": True, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 1411 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .434,.650 end} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 1 end,
+                GetInfo=function() return {questID=788,title="Cutting Teeth"} end,
+                GetQuestObjectives=function() return {{text="2/10 Mottled Boar slain"}} end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Pick up  Sarkoth", ns.ui.detail.text)
+        self.assertIn("Cutting Teeth", ns.ui.questStatus.text)
+        self.assertIn("2/10 Mottled Boar slain", ns.ui.questStatus.text)
+
+    def test_sarkoth_ready_to_turn_in_and_followup_delivery(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=2, completed=[4641, 788],
+                            saved_state={"currentStep": 1, "initialized": True, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 1411 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .407,.663 end} end,
+            }
+            local id = 790
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 2 end,
+                GetInfo=function(i)
+                    if i == 1 then return {questID=id,title="Sarkoth",isComplete=id == 790} end
+                    return {questID=789,title="Sting of the Scorpid"}
+                end,
+                GetQuestObjectives=function() return {{text="0/10 Scorpid Worker Tail"}} end,
+            }
+            function acceptSarkothFollowup()
+                completedQuests[790], id = true, 804
+                Fire("QUEST_LOG_UPDATE")
+            end
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Turn in  Sarkoth", ns.ui.detail.text)
+        self.assertIn("Hana'zua", ns.ui.detail.text)
+        lua.globals().acceptSarkothFollowup()
+        self.assertIn("Turn in  Sarkoth", ns.ui.detail.text)
+        self.assertIn("Gornek", ns.ui.detail.text)
+
+    def test_adventurer_requires_a_live_journal_offer(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=4)
+        lua.globals().guide = ns
+        guessed, legacy, offered = lua.execute("""
+            local quests = {{id=96652,title="The Adventurer"}}
+            local function state() return "pickup" end
+            local here = {1411,.43,.691}
+            return #guide.collectQuestActions(quests,state,4),
+                #guide.nextActions(quests,state,4,here),
+                #guide.collectQuestActions(quests,state,5,nil,{offers={[96652]={point=here}}})
+        """)
+        self.assertEqual((guessed, legacy, offered), (0, 0, 1))
+
+    def test_valley_exit_routes_to_senjin_before_brakk_delivery(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=5, completed=[794],
+                            saved_state={"currentStep": 2, "initialized": True, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 1411 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .435,.689 end} end,
+                GetMapInfo=function() return {name="Durotar"} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 2 end,
+                GetInfo=function(i)
+                    if i == 1 then return {questID=805,title="Report to Sen'jin Village"} end
+                    return {questID=96652,title="The Adventurer"}
+                end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Master Gadrin", ns.ui.detail.text)
+        pin = lua.globals().frames.LevelingGuidePinButton
+        pin.OnClick(pin)
+        self.assertIn("Durotar (55.9, 74.7)", lua.globals().lastMessage)
+
+    def test_camping_pickups_require_learned_professions(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=7)
+        lua.globals().guide = ns
+        modern, legacy, accepted, learned = lua.execute("""
+            function GetProfessions() return 1, 2, nil, nil, 5, 6 end
+            function GetProfessionInfo(index)
+                if index == 1 then return "Tailoring",nil,75,nil,nil,nil,197 end
+                if index == 2 then return "Enchanting",nil,4,nil,nil,nil,333 end
+                if index == 5 then return "Cooking",nil,55,nil,nil,nil,185 end
+                return "First Aid",nil,1,nil,nil,nil,129
+            end
+            local quests = {{id=97900,title="Camping 101: Blacksmithing"},
+                            {id=97901,title="Camping 101: Enchanting"}}
+            local function state(id) return id == 96604 and "done" or "pickup" end
+            local current = guide.collectQuestActions(quests,state,7)
+            local fallback = guide.nextActions(quests,state,7,{1411,.52,.474})
+            local accepted = guide.collectQuestActions(quests,state,7,{{id=97900,status="turnin"}})
+            GetProfessions, GetProfessionInfo = nil, nil
+            GetNumSkillLines = function() return 1 end
+            GetSkillLineInfo = function() return "Blacksmithing",false,nil,1 end
+            return current[1].quest.id, fallback[1].quest.id, accepted[1].status,
+                guide.collectQuestActions(quests,state,7)[1].quest.id
+        """)
+        self.assertEqual((modern, legacy, accepted, learned), (97901, 97901, "pickup", 97900))
+
+    def test_razor_hill_unlocks_wreckage_before_the_coast(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=7, completed=[805],
+                            saved_state={"currentStep": 2, "initialized": True, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 1411 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .583,.482 end} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return completedQuests[784] and 1 or 2 end,
+                GetInfo=function(i)
+                    if i == 1 then return {questID=818,title="A Solvent Spirit"} end
+                    return {questID=784,title="Vanquish the Betrayers",isComplete=true}
+                end,
+                GetQuestObjectives=function() return {{text="0/4 Intact Makrura Eye"}} end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Turn in  Vanquish the Betrayers", ns.ui.detail.text)
+        lua.execute('completedQuests[784]=true; Fire("QUEST_LOG_UPDATE")')
+        self.assertIn("Pick up  From The Wreckage", ns.ui.detail.text)
+
+    def test_heglan_route_flags_the_wrong_way_initial_detour(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=8)
+        lua.globals().guide = ns
+        self.assertTrue(lua.execute("""
+            local r = guide.routes
+            local path = assert(r.find(1411,53.9,43.7,1411,58.6,45.6,
+                {detailed=true,player=true,swim=false,preferRoads=true}))
+            local from, nextPoint, goal = path.pts[1], path.pts[2], path.pts[#path.pts]
+            return guide.walkApproachUnreliable(path,from.X,from.Y,nextPoint.X,nextPoint.Y,
+                goal.X,goal.Y,path.yards)
+        """))
+
+    def test_durotar_coast_shows_nearby_handin_and_keeps_working_after_threat(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=8, completed=[784, 823, 805],
+                            saved_state={"currentStep": 2, "initialized": True, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            local x,y,id = .587,.457,99048
+            C_Map = {
+                GetBestMapForUnit=function() return 1411 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return x,y end} end,
+                GetMapWorldSize=function() return 5287.5,3525 end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 3 end,
+                GetInfo=function(i)
+                    if i == 1 then return {questID=id,title=id == 99048 and "A Missing Hand" or "Threat from Below",
+                        isComplete=id == 99049} end
+                    if i == 2 then return {questID=825,title="From The Wreckage...."} end
+                    return {questID=818,title="A Solvent Spirit"}
+                end,
+                GetQuestObjectives=function(quest)
+                    if quest == 825 then return {{text="0/3 Gnomish Tools"}} end
+                    if quest == 818 then return {{text="0/4 Intact Makrura Eye"},{text="0/8 Crawler Mucus"}} end
+                    return {{text="Find Heglan"}}
+                end,
+            }
+            function finishThreat()
+                completedQuests[99048],x,y,id = true,.612,.450,99049
+                Fire("QUEST_LOG_UPDATE")
+            end
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Turn in  A Missing Hand", ns.ui.detail.text)
+        self.assertIn("Gnomish Tools", ns.ui.detail.text)
+        lua.globals().finishThreat()
+        self.assertIn("Gnomish Tools", ns.ui.detail.text)
+        self.assertNotIn("Turn in  Threat from Below", ns.ui.detail.text)
+
+    def test_echo_isles_do_here_includes_zalazane_trolls(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=9, completed=[784, 805, 823],
+                            saved_state={"currentStep": 2, "initialized": True, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            function GetSubZoneText() return "Echo Isles" end
+            C_Map = {
+                GetBestMapForUnit=function() return 1411 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .676,.826 end} end,
+                GetMapWorldSize=function() return 5287.5,3525 end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 3 end,
+                GetInfo=function(i)
+                    if i == 1 then return {questID=815,title="Break a Few Eggs"} end
+                    if i == 2 then return {questID=826,title="Zalazane"} end
+                    return {questID=825,title="From The Wreckage....",isComplete=true}
+                end,
+                GetQuestObjectives=function(id)
+                    if id == 815 then return {{text="2/3 Taillashers' Eggs"}} end
+                    return {{text="3/8 Hexed Troll slain"},{text="6/8 Voodoo Troll slain"},
+                        {text="0/1 Zalazane's Head"}}
+                end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Do here", ns.ui.detail.text)
+        self.assertIn("Break a Few Eggs", ns.ui.detail.text)
+        self.assertIn("Zalazane", ns.ui.detail.text)
+        self.assertIn("3/8 Hexed Troll slain", ns.ui.detail.text)
+        self.assertIn("6/8 Voodoo Troll slain", ns.ui.detail.text)
+
+    def test_finished_wreckage_continues_to_isles_with_solvent_spirit_progress(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=8, completed=[784, 805, 823, 99048],
+                            saved_state={"currentStep": 2, "initialized": True, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 1411 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return coastalX or .629,coastalY or .463 end} end,
+            }
+            local ids = {818,825,99049,815,97901}
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return #ids end,
+                GetInfo=function(i)
+                    return {questID=ids[i],title=({"A Solvent Spirit","From The Wreckage....",
+                        "Threat from Below","Break a Few Eggs","Camping 101: Enchanting"})[i],isComplete=i==2 or i==3 or i==4 and eggsReady or i==1 and solventReady}
+                end,
+                GetQuestObjectives=function(id)
+                    if id==818 then
+                        if eggsReady then return {{text="4/4 Intact Makrura Eye",finished=true},
+                            {text="6/8 Crawler Mucus"}} end
+                        return {{text="1/4 Intact Makrura Eye"},{text="1/8 Crawler Mucus"}}
+                    end
+                    return {{text="0/3 Taillashers' Eggs"}}
+                end,
+            }
+            function continueSouth()
+                coastalX, coastalY = .639,.566
+                Fire("QUEST_LOG_UPDATE")
+            end
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Break a Few Eggs", ns.ui.detail.text)
+        self.assertIn("1/4 Intact Makrura Eye", ns.ui.questStatus.text)
+        self.assertIn("1/8 Crawler Mucus", ns.ui.questStatus.text)
+        lua.globals().continueSouth()
+        self.assertIn("Break a Few Eggs", ns.ui.detail.text)
+        self.assertNotIn("Camping 101", ns.ui.detail.text)
+        self.assertEqual(ns.ui.questStatus.text.count("A Solvent Spirit"), 1)
+        lua.execute('eggsReady=true; coastalX,coastalY=.676,.826; Fire("QUEST_LOG_UPDATE")')
+        self.assertIn("A Solvent Spirit", ns.ui.detail.text)
+        self.assertNotIn("Along the way", ns.ui.questStatus.text)
+        lua.execute('solventReady=true; Fire("QUEST_LOG_UPDATE")')
+        self.assertNotIn("Do  A Solvent Spirit", ns.ui.detail.text)
+
+    def test_kolkar_crag_before_senjin_handins(self):
+        lua, ns = new_addon(use_actual_route=True, race=2, level=9, completed=[784,805,823],
+                            saved_state={"currentStep":2, "initialized":True, "routeVersion":1})
+        lua.execute("""
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 1411 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .611,.868 end} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 3 end,
+                GetInfo=function(i)
+                    if i==1 then return {questID=786,title="Thwarting Kolkar Aggression",isComplete=plansDone} end
+                    if i==2 then return {questID=818,title="A Solvent Spirit",isComplete=true} end
+                    return {questID=96873,title="A Pain in the Neck",isComplete=true}
+                end,
+                GetQuestObjectives=function()
+                    return {{text="0/1 Valley of Trials plans"},{text="0/1 Sen'jin plans"},{text="0/1 Orgrimmar plans"}}
+                end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Thwarting Kolkar Aggression", ns.ui.detail.text)
+        lua.execute('plansDone=true; Fire("QUEST_LOG_UPDATE")')
+        self.assertIn("Turn in", ns.ui.detail.text)
+
+    def test_camping_skill_training_stays_off_route_until_turnin_is_usable(self):
+        lua, ns = new_addon(use_actual_route=True, level=10, race=2)
+        lua.globals().guide = ns
+        self.assertEqual(lua.execute("""
+            local rank = 4
+            GetProfessions = function() return 1 end
+            GetProfessionInfo = function() return "Enchanting",nil,rank,nil,nil,nil,333 end
+            local quest = {id=97901,title="Camping 101: Enchanting"}
+            local function count(status)
+                local function state() return status end
+                return #guide.collectQuestActions({quest},state,10), #guide.nextActions({quest},state,10)
+            end
+            local a,b=count("objective")
+            local c,d=count("turnin")
+            rank=20
+            local e,f=count("turnin")
+            return a,b,c,d,e,f
+        """), (0,0,0,0,1,1))
+
+    def test_riverglades_local_work_defers_feralas_delivery(self):
+        _, probe = new_addon(use_actual_route=True, level=41, race=2)
+        step = next(i for i, value in probe.steps.items() if value.id == "river_horde_riverbank")
+        lua, ns = new_addon(use_actual_route=True, level=41, race=2,
+                            saved_state={"currentStep": step, "initialized": True, "routeVersion": 1,
+                                         "trackerUI": {"previewOpen": True}})
+        lua.execute("""
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 2548 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .556,.544 end} end,
+                GetMapInfo=function(id) return {name=id==1444 and "Feralas" or "Riverglades"} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 2 end,
+                GetInfo=function(i)
+                    if i==1 then return {questID=95033,title="On the Other Side",isComplete=true} end
+                    return {questID=95982,title="Not My Circus",isComplete=true}
+                end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertNotIn("On the Other Side", ns.ui.detail.text)
+        self.assertIn("Later", ns.ui.questStatus.text)
+        self.assertIn("On the Other Side", ns.ui.questStatus.text)
+        self.assertIn("Feralas", ns.ui.questStatus.text)
+
+    def test_launcher_is_independent_of_minimap_and_hides_in_edit_mode(self):
+        lua, ns = new_addon(use_actual_route=True)
+        self.assertTrue(lua.execute("""
+            local launcher = frames.LevelingGuideMinimapButton
+            return launcher.parent == UIParent and launcher:IsShown()
+        """))
+        lua.execute('EditModeManagerFrame={IsShown=function() return true end}')
+        ns.ui.navigationDriver.OnUpdate(ns.ui.navigationDriver, 0.2)
+        self.assertFalse(lua.globals().frames.LevelingGuideMinimapButton.shown)
+        lua.execute('EditModeManagerFrame=nil')
+        ns.ui.navigationDriver.OnUpdate(ns.ui.navigationDriver, 0.2)
+        self.assertTrue(lua.globals().frames.LevelingGuideMinimapButton.shown)
+
+    def test_generated_quick_handoffs_keep_faction_gates_and_cannot_anchor(self):
+        lua, ns = new_addon(use_actual_route=True)
+        lua.globals().guide = ns
+        count, maps, horde, alliance, anchors = lua.execute("""
+            local count, maps = 0, 0
+            for map, quests in pairs(guide.quickQuestsByMap) do
+                maps = maps + 1
+                for _, quest in ipairs(quests) do
+                    local data = guide.questActions[quest.id]
+                    assert(quest.quick and quest.deliver and data.start[1] == map and data.finish[1] == map)
+                    count = count + 1
+                end
+            end
+            local quests = guide.quickQuestsByMap[1411]
+            local function state(id) return id == 794 and "done" or "pickup" end
+            local function offered(side, race)
+                for _, action in ipairs(guide.collectQuestActions(quests,state,5,{}, {faction=side,race=race})) do
+                    if action.quest.id == 805 then return true end
+                end
+                return false
+            end
+            local anchors = guide.nextActions(quests,state,5,{1411,.52,.43})
+            return count,maps,offered("Horde",2),offered("Alliance",1),#anchors
+        """)
+        self.assertGreaterEqual(count, 50)
+        self.assertGreaterEqual(maps, 20)
+        self.assertTrue(horde)
+        self.assertFalse(alliance)
+        self.assertEqual(anchors, 0)
+
+    def test_silverpine_quick_pickups_share_hub_without_taking_over(self):
+        lua, ns = new_addon(use_actual_route=True, race=96, level=16)
+        lua.globals().guide = ns
+        actions, only_quick, locked = lua.execute("""
+            local shortlist
+            for _, step in ipairs(guide.steps) do
+                if step.id == "silverpine_14_16" then shortlist = step.quests end
+            end
+            local quests, quick = {}, {}
+            for _, quest in ipairs(shortlist) do
+                if quest.id == 447 or quest.quick then quests[#quests+1] = quest end
+                if quest.quick then quick[#quick+1] = quest end
+            end
+            local function state() return "pickup" end
+            local here = {1421,.429,.409}
+            local planned = guide.nextActions(quests,state,16,here)
+            local alone = guide.nextActions(quick,state,16,here)
+            local available = guide.collectQuestActions(quick,state,16,{}, {faction="Horde",race=96})
+            return planned, alone, available
+        """)
+        self.assertEqual(actions[1].quest.id, 447)
+        self.assertIn(428, [action.quest.id for action in actions.values()])
+        self.assertEqual(len(only_quick), 0)
+        self.assertNotIn(429, [action.quest.id for action in locked.values()])
+        self.assertNotIn(438, [action.quest.id for action in locked.values()])
+
+    def test_silverpine_recipe_turnin_replays_sepulcher_flight_approach(self):
+        lua, ns = new_addon(use_actual_route=True, race=96, level=17)
+        lua.globals().guide = ns
+        plan = lua.execute("""
+            return guide.transport.plan({
+                origin={1421,.388,.162},goal={1458,.486,.694},faction="Horde",known={[10]=true,[11]=true},
+                walkQuery=function(a,b,callback)
+                    callback(guide.routes.find(a[1],a[2]*100,a[3]*100,b[1],b[2]*100,b[3]*100,
+                        {preferRoads=true,swim=false,detailed=true}))
+                end,
+            }).result
+        """)
+        self.assertEqual(plan.status, "ready")
+        self.assertEqual([leg.mode for leg in plan.legs.values()], ["walk", "taxi", "walk"])
+        self.assertEqual(plan.legs[2].fromTaxi, 10)
+        self.assertEqual(plan.legs[2].toTaxi, 11)
+        self.assertAlmostEqual(plan.legs[1].path.yards, 1145, delta=40)
+
+    def test_sepulcher_routes_recipe_to_spiders_instead_of_dungeon_objective(self):
+        _, probe = new_addon(use_actual_route=True, race=96, level=17)
+        rol = next(i for i, s in probe.steps.items() if s.id == "rol")
+        lua, ns = new_addon(use_actual_route=True, race=96, level=17,
+                            saved_state={"currentStep": rol, "routeVersion": 1})
+        lua.globals().guide = ns
+        lua.execute("""
+            C_Map = {
+                GetBestMapForUnit=function() return 1421 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .486,.388 end} end,
+                GetMapWorldSize=function() return 4200,2800 end,
+                GetMapInfo=function() return {name="Silverpine Forest"} end,
+            }
+            function IsInInstance() return false end
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 2 end,
+                GetInfo=function(i)
+                    if i == 1 then return {questID=92401,title="A Frightened Request"} end
+                    return {questID=447,title="A Recipe For Death"}
+                end,
+                GetQuestObjectives=function(id)
+                    if id == 447 then return {{text="0/6 Grizzled Bear Heart"},{text="0/6 Skittering Blood"}} end
+                    return {{text="Investigate Edward"}}
+                end,
+            }
+            guide.questLoop=function(_,anchor,_,_,done) done({anchor}) end
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Head to the spiders", ns.ui.detail.text)
+        self.assertNotIn("A Frightened Request", ns.ui.detail.text)
+        pin = lua.globals().frames.LevelingGuidePinButton
+        pin.OnClick(pin)
+        self.assertIn("Silverpine Forest (35.7, 14.0)", lua.globals().lastMessage)
+
+    def test_rol_last_pickup_routes_to_entrance_before_unrelated_turnin(self):
+        _, probe = new_addon(use_actual_route=True, race=96, level=18)
+        rol = next(i for i, step in probe.steps.items() if step.id == "rol")
+        lua, ns = new_addon(use_actual_route=True, race=96, level=18,
+                            completed=[356, 99156, 447, 450, 451],
+                            saved_state={"currentStep": rol, "routeVersion": 1})
+        lua.execute("""
+            local ids = {92401, 92421, 92422, 1061, 95216}
+            local count = 4
+            C_Map = {
+                GetBestMapForUnit=function() return 1420 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .54,.68 end} end,
+                GetMapWorldSize=function() return 4200,2800 end,
+                GetMapInfo=function() return {name="Tirisfal Glades"} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return count end,
+                GetInfo=function(i) return {questID=ids[i],title="Quest " .. ids[i],
+                    isComplete=i == 4 and 1 or nil} end,
+                GetQuestObjectives=function() return {{text="Do the objective"}} end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+            count = 5
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Enter  Ruins of Lordaeron", ns.ui.detail.text)
+        self.assertIn("4 dungeon quests in your log", ns.ui.detail.text)
+        pin = lua.globals().frames.LevelingGuidePinButton
+        pin.OnClick(pin)
+        self.assertIn("Tirisfal Glades (63.3, 67.5)", lua.globals().lastMessage)
+
+    def test_rol_exit_prefers_nearby_delivery_and_calls_out_elevators(self):
+        _, probe = new_addon(use_actual_route=True, race=96, level=18)
+        rol = next(i for i, step in probe.steps.items() if step.id == "rol")
+        lua, ns = new_addon(use_actual_route=True, race=96, level=18,
+                            saved_state={"currentStep": rol, "routeVersion": 1})
+        lua.execute("""
+            local ids = {97288, 92401, 95204, 92421, 95216}
+            playerY = .155
+            C_Map = {
+                GetBestMapForUnit=function() return 1458 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .659,playerY end} end,
+                GetMapWorldSize=function() return 959,640 end,
+                GetMapInfo=function() return {name="Undercity"} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return #ids end,
+                GetInfo=function(i)
+                    return {questID=ids[i],title="Quest " .. ids[i],
+                        isComplete=(i ~= 1 and i ~= 3) and 1 or nil}
+                end,
+                GetQuestObjectives=function() return {{text="Deliver the item"}} end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("Turn in  Crest of Lordaeron", ns.ui.detail.text)
+        self.assertIn("Take the elevators down", ns.ui.detail.text)
+        lua.globals().playerY = .36
+        lua.globals().Fire("QUEST_LOG_UPDATE")
+        self.assertIn("Turn in  Crest of Lordaeron", ns.ui.detail.text)
+        self.assertNotIn("Take the elevators down", ns.ui.detail.text)
+
+    def test_dungeon_reminder_is_opt_in_and_dismissal_keeps_outdoor_route(self):
+        lua, ns = new_addon(use_actual_route=True, race=96, level=13,
+                            saved_state={"currentStep": 1, "routeVersion": 1})
+        frames = lua.globals().frames
+        self.assertFalse(frames.LevelingGuideDungeonReminder.IsShown(frames.LevelingGuideDungeonReminder))
+        ns.db.trackerUI.dungeonReminders = True
+        lua.globals().Fire("QUEST_LOG_UPDATE")
+        self.assertTrue(frames.LevelingGuideDungeonReminder.IsShown(frames.LevelingGuideDungeonReminder))
+        current = ns.db.currentStep
+        dismiss = frames.LevelingGuideDungeonReminderDismiss
+        dismiss.OnClick(dismiss)
+        self.assertTrue(any(ns.db.dungeonRemindersSeen.values()))
+        self.assertEqual(current, ns.db.currentStep)
+        self.assertIsNone(ns.db.returnStep)
+        self.assertFalse(frames.LevelingGuideDungeonReminder.IsShown(frames.LevelingGuideDungeonReminder))
+
+    def test_silverpine_arrow_prefers_the_road_to_the_sepulcher(self):
+        lua, ns = new_addon(use_actual_route=True, race=96, level=16)
+        for x, y in ((57.3, 12.9), (55.8, 14.8)):
+            with self.subTest(x=x, y=y):
+                path = ns.routes.find(1421, x, y, 1421, 42.9, 40.9, lua.table_from({
+                    "detailed": True, "swim": False, "preferRoads": True,
+                }))
+                self.assertTrue(all(path.pts[index].road for index in range(2, 9)))
+                self.assertLess(path.yards, 1300)
+
+    def test_dungeon_tracking_matches_cross_route_and_unlisted_instances(self):
+        lua, ns = new_addon(use_actual_route=True, faction="Horde", race=96, level=40)
+        lua.execute("""
+            function IsInInstance() return true,"party" end
+            function GetInstanceInfo() return currentDungeon end
+            currentDungeon = "Scarlet Monastery - Library"
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 4 end,
+                GetInfo=function(i)
+                    if i == 1 then return {isHeader=true,title="Scarlet Monastery"} end
+                    if i == 2 then return {questID=990001,title="Library quest"} end
+                    if i == 3 then return {isHeader=true,title="An Unlisted Dungeon"} end
+                    return {questID=990002,title="Unlisted quest"}
+                end,
+                GetQuestObjectives=function() return {{text="0/1 Dungeon objective"}} end,
+            }
+            Fire("PLAYER_ENTERING_WORLD")
+        """)
+        self.assertIn("Library quest", ns.ui.detail.text)
+        self.assertNotIn("Unlisted quest", ns.ui.detail.text)
+        lua.execute('currentDungeon="An Unlisted Dungeon"; Fire("PLAYER_ENTERING_WORLD")')
+        self.assertIn("Unlisted quest", ns.ui.detail.text)
+        self.assertNotIn("Library quest", ns.ui.detail.text)
+
+    def test_rfc_tracks_inside_a_different_route_step_and_flight_hides_arrow(self):
+        lua, ns = new_addon(use_actual_route=True, level=16, race=96)
+        original = ns.getCurrentStep()
+        lua.execute("""
+            function IsInInstance() return inside == true, "party" end
+            function GetInstanceInfo()
+                if inside then return "Ragefire Chasm","party",nil,nil,nil,nil,nil,389 end
+                return "Kalimdor","none",nil,nil,nil,nil,nil,1
+            end
+            function UnitOnTaxi() return flying end
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 2 end,
+                GetInfo=function(i)
+                    if i == 1 then return {questID=5761,title="Slaying the Beast"} end
+                    return {questID=870,title="The Forgotten Pools"}
+                end,
+                GetQuestObjectives=function() return {{text="0/1 Dungeon objective"}} end,
+            }
+            inside=true
+            Fire("PLAYER_ENTERING_WORLD")
+        """)
+        self.assertEqual(ns.getCurrentStep(), original)
+        self.assertIn("Slaying the Beast", ns.ui.detail.text)
+        self.assertNotIn("The Forgotten Pools", ns.ui.detail.text)
+        lua.execute('inside=false; flying=true; Fire("PLAYER_ENTERING_WORLD")')
+        self.assertFalse(ns.ui.navigationArrow.shown)
+        self.assertEqual(ns.ui.navigationDistance.text, "In flight")
+
+    def test_wailing_caverns_instance_id_wins_over_outdoor_map_and_taxi_state(self):
+        _, probe = new_addon(use_actual_route=True, race=96, level=20)
+        wc = next(i for i, step in probe.steps.items() if step.id == "wc")
+        lua, ns = new_addon(use_actual_route=True, race=96, level=20,
+                            saved_state={"currentStep": wc, "routeVersion": 1})
+        lua.globals().guide = ns
+        lua.execute("""
+            function IsInInstance() return false,"none" end
+            function GetInstanceInfo() return "The Barrens","none",nil,nil,nil,nil,nil,43 end
+            function UnitOnTaxi() return true end
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 2 end,
+                GetInfo=function(i)
+                    if i == 1 then return {questID=1486,title="Deviate Hides"} end
+                    return {questID=877,title="The Stagnant Oasis"}
+                end,
+                GetQuestObjectives=function() return {{text="0/1 Dungeon objective"}} end,
+            }
+            Fire("ZONE_CHANGED_INDOORS")
+        """)
+        self.assertIn("Deviate Hides", ns.ui.detail.text)
+        self.assertNotIn("The Stagnant Oasis", ns.ui.detail.text)
+        self.assertFalse(ns.ui.navigationArrow.shown)
+        self.assertNotEqual(ns.ui.navigationDistance.text, "In flight")
+        pickups = lua.execute("""
+            for _, action in ipairs(guide.collectQuestActions(guide.steps[...].quests,
+                    function() return "pickup" end, 20)) do
+                if action.quest.id == 6981 then return true end
+            end
+            return false
+        """, wc)
+        self.assertFalse(pickups)
+
+    def test_rol_prerequisites_and_exploring_horde_city_filters(self):
+        lua, ns = new_addon(use_actual_route=True, level=18, race=96)
+        lua.globals().guide = ns
+        blocked, unlocked, org, bluff = lua.execute("""
+            local quests = {{id=92422,title="Wrath"},{id=95216,title="Plague"}}
+            local function pickups(done)
+                return guide.collectQuestActions(quests,function(id)
+                    return done[id] and "done" or "pickup"
+                end,18,{}, {race=96,faction="Horde"})
+            end
+            local row = {id=93739,title="Exploring the Horde",status="objective",objectives={
+                {finished=true},{finished=true},{text="Speak with Cairne"},{text="Speak with Sylvanas"},
+            }}
+            local function explore(map)
+                return guide.collectQuestActions({},function() return "objective" end,18,{row},{currentMap=map})
+            end
+            return pickups({[356]=true}), pickups({[356]=true,[99156]=true,[451]=true}),
+                explore(1454), explore(1456)
+        """)
+        self.assertEqual(len(blocked), 0)
+        self.assertEqual(len(unlocked), 2)
+        self.assertEqual(len(org), 0)
+        self.assertEqual(bluff[1].objectiveIndex, 3)
+        self.assertEqual(bluff[1].point[1], 1456)
+
     def test_trangul_pickups_wait_for_kromrosh_patrol_turnin(self):
         lua, ns = new_addon(use_actual_route=True, level=41)
         lua.globals().guide = ns
@@ -240,6 +925,97 @@ class AddonTests(unittest.TestCase):
         self.assertNotIn("Do  It Takes Guts", ns.ui.detail.text)
         lua.execute('entrailsDone=true; Fire("QUEST_LOG_UPDATE")')
         self.assertNotIn("3/15 Beast Entrails", ns.ui.questStatus.text)
+
+    def test_ratchet_tusks_are_hidden_during_dungeon_prep(self):
+        _, probe = new_addon(use_actual_route=True, race=96, level=20)
+        wc = next(i for i, step in probe.steps.items() if step.id == "wc")
+        lua, ns = new_addon(use_actual_route=True, race=96, level=20,
+                            saved_state={"currentStep": wc, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 1413 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .637,.386 end} end,
+                GetMapWorldSize=function() return 10133,6756 end,
+                GetMapInfo=function() return {name="The Barrens"} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return 1 end,
+                GetInfo=function() return {questID=899,title="Consumed by Hatred"} end,
+                GetQuestObjectives=function() return {{text="0/60 Bristleback Quilboar Tusk"}} end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertNotIn("Along the way", ns.ui.questStatus.text)
+        self.assertNotIn("Bristleback Quilboar Tusk", ns.ui.questStatus.text)
+        self.assertNotIn("Consumed by Hatred", ns.ui.detail.text)
+        actions = ns.nextActions(lua.table_from([lua.table_from({"id": 899})]),
+                                 lua.eval('function() return "turnin" end'), 20)
+        self.assertEqual(actions[0][1].npc, "Mankrik")
+
+    def test_ratchet_dungeon_prep_routes_stagnant_oasis_before_outdoor_grinds(self):
+        probe_lua, probe = new_addon(use_actual_route=True, race=96, level=20)
+        path = probe.routes.find(1413, 63.6, 43, 1413, 55.6, 42.8, probe_lua.table_from({
+            "detailed": True, "swim": False, "preferRoads": True, "player": True,
+        }))
+        self.assertAlmostEqual(path.yards, 1394, delta=30)
+        wc = next(i for i, step in probe.steps.items() if step.id == "wc")
+        lua, ns = new_addon(use_actual_route=True, race=96, level=20, completed=[870],
+                            saved_state={"currentStep": wc, "routeVersion": 1})
+        lua.execute("""
+            function IsInInstance() return false end
+            function GetPlayerFacing() return 0 end
+            C_Map = {
+                GetBestMapForUnit=function() return 1413 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .636,.430 end} end,
+                GetMapWorldSize=function() return 10133,6756 end,
+                GetMapInfo=function() return {name="The Barrens"} end,
+            }
+            local ids = {899, 887, 895, 877}
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return #ids end,
+                GetInfo=function(i) return {questID=ids[i],title="Quest " .. ids[i]} end,
+                GetQuestObjectives=function(id) return {{text=id == 877
+                    and "0/1 Test the Dried Seeds" or "Gather items"}} end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        """)
+        self.assertIn("The Stagnant Oasis", ns.ui.detail.text)
+        self.assertNotIn("Consumed by Hatred", ns.ui.detail.text)
+        pin = lua.globals().frames.LevelingGuidePinButton
+        pin.OnClick(pin)
+        self.assertIn("The Barrens (55.6, 42.8)", lua.globals().lastMessage)
+
+    def test_wc_cave_pickups_then_altered_beings_instead_of_port(self):
+        _, probe = new_addon(use_actual_route=True, race=96, level=21)
+        wc = next(i for i, step in probe.steps.items() if step.id == "wc")
+        lua, ns = new_addon(use_actual_route=True, race=96, level=21, completed=[870, 877],
+                            saved_state={"currentStep": wc, "routeVersion": 1})
+        lua.execute("""
+            local ids = {880, 959}
+            function IsInInstance() return false end
+            C_Map = {
+                GetBestMapForUnit=function() return 1413 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .451,.352 end} end,
+                GetMapWorldSize=function() return 10133,6756 end,
+                GetMapInfo=function() return {name="The Barrens"} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return #ids end,
+                GetInfo=function(i) return {questID=ids[i],title="Quest " .. ids[i]} end,
+                GetQuestObjectives=function() return {{text="0/1 Objective"}} end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+            function acceptCaveQuests()
+                ids[3], ids[4] = 1486, 1487
+                Fire("QUEST_LOG_UPDATE")
+            end
+        """)
+        self.assertIn("Deviate Hides", ns.ui.detail.text)
+        self.assertIn("Deviate Eradication", ns.ui.detail.text)
+        lua.globals().acceptCaveQuests()
+        self.assertIn("Altered Beings", ns.ui.detail.text)
+        self.assertNotIn("Trouble at the Docks", ns.ui.detail.text)
 
     def test_arrow_route_preserves_terrain_waypoints_and_entry_bends(self):
         lua, ns = new_addon(use_actual_route=True, race=96, level=59)
@@ -475,6 +1251,221 @@ class AddonTests(unittest.TestCase):
         lua.execute("planRequests[1].ready(planRequests[1].actions)")
         self.assertIn("Second stop", ns.ui.detail.text)
 
+    def test_mode_a_holds_the_pin_and_requires_opt_in_for_nearby_work(self):
+        lua, ns = new_addon(use_actual_route=True, race=96, level=59)
+        lua.globals().guide = ns
+        lua.execute('''
+            C_Map = {
+                GetBestMapForUnit=function() return 2482 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .544,.638 end} end,
+            }
+            function IsInInstance() return false end
+            local main = {key="96979:objective",quest={id=96979,title="Sacred Refreshment"},
+                status="objective",point={2482,.419,.456},stop=1}
+            local nearby = {key="96296:turnin",quest={id=96296,title="Fetid Corruption"},
+                status="turnin",point={2482,.544,.638},stop=2}
+            guide.nextActions = function() return {main} end
+            guide.collectQuestActions = function() return ready and {main,nearby} or {main} end
+            guide.questLoop = function(_, _, _, _, done)
+                done(ready and {nearby,main} or {main})
+            end
+            guide.routes.find = function(_,_,_,_,_,_,options)
+                if options.callback then options.callback(nil) end
+                return {}
+            end
+            function chooseOption(label)
+                SlashCmdList.LEVELINGGUIDE("settings")
+                for _, button in ipairs(frames.LevelingGuideOptions.buttons) do
+                    if button:IsShown() and button.text:find(label, 1, true) then
+                        button:OnClick()
+                        return
+                    end
+                end
+                error("Missing menu option " .. label)
+            end
+            chooseOption("Start playtest trace")
+            chooseOption("Committed hub loops")
+            ready = true
+            Fire("QUEST_LOG_UPDATE")
+        ''')
+        self.assertEqual(ns.db.routeTestMode, "a")
+        self.assertIn("Sacred Refreshment", ns.ui.detail.text)
+        self.assertIn("Nearby (optional) · Fetid Corruption", ns.ui.questStatus.text)
+        command = lua.globals().SlashCmdList.LEVELINGGUIDE
+        lua.globals().chooseOption("Do nearby work")
+        self.assertIn("Fetid Corruption", ns.ui.detail.text)
+        lua.globals().chooseOption("Return to pinned stop")
+        self.assertIn("Sacred Refreshment", ns.ui.detail.text)
+        command("nearby")
+        lua.execute('ready = false; Fire("QUEST_LOG_UPDATE")')
+        self.assertIn("Sacred Refreshment", ns.ui.detail.text)
+        trace = ns.playTrace.export(ns.playTrace)
+        self.assertIn("DETOUR_START", trace)
+        self.assertIn("DETOUR_RETURN", trace)
+        self.assertIn("DETOUR_END", trace)
+        self.assertIn("source=pinned", trace)
+
+    def test_mode_b_switches_in_place_and_rejoins_at_the_target_level(self):
+        cases = (
+            (96, "Horde", 22, 24, 1413, "hillsbrad_22_24", "stonetalon_24_26", "Northern Barrens",
+             (4921, 899, 868), 527),
+            (1, "Alliance", 18, 20, 1433, "wetlands_18_22", "duskwood_20_26", "Redridge Mountains",
+             (125, 127, 244, 246), 469),
+        )
+        for race, faction, level, target, map_id, branch_id, rejoin, title, quests, remote in cases:
+            with self.subTest(faction=faction):
+                _, initial = new_addon(use_actual_route=True, race=race, faction=faction, level=level)
+                index = next(i for i, step in initial.steps.items() if step.id == branch_id)
+                lua, ns = new_addon(use_actual_route=True, race=race, faction=faction, level=level,
+                                    saved_state={"routeVersion": 1, "currentStep": index}, completed=quests)
+                lua.globals().mapID, lua.globals().remoteQuest = map_id, remote
+                lua.execute('''
+                    C_Map = {
+                        GetBestMapForUnit=function() return mapID end,
+                        GetPlayerMapPosition=function() return {GetXY=function() return .50,.50 end} end,
+                    }
+                    function IsInInstance() return false end
+                    C_QuestLog = {
+                        GetNumQuestLogEntries=function() return 1 end,
+                        GetInfo=function() return {questID=remoteQuest,title="Remote hand-in",isComplete=true} end,
+                        IsComplete=function(id) return id==remoteQuest end,
+                    }
+                ''')
+                command = lua.globals().SlashCmdList.LEVELINGGUIDE
+                command("mode b")
+                lua.globals().Fire("QUEST_LOG_UPDATE")
+                self.assertEqual(ns.db.currentStep, index)
+                self.assertEqual(ns.steps[index].id, branch_id)
+                self.assertIn(title, ns.ui.heading.text)
+                self.assertIn(f"Stay here until level {target}", ns.ui.questStatus.text)
+                self.assertNotIn("Remote hand-in", ns.ui.detail.text)
+                self.assertFalse(lua.globals().frames.LevelingGuideNextButton.enabled)
+                lua.globals().frames.LevelingGuideNextButton.OnClick()
+                self.assertEqual(ns.db.currentStep, index)
+                command("mode a")
+                self.assertEqual(ns.steps[index].id, branch_id)
+                self.assertIsNone(ns.steps[index].regionalUntil)
+                command("mode b")
+                resumed_lua, resumed = new_addon(use_actual_route=True, race=race, faction=faction, level=level,
+                                                  saved_state={"routeVersion": ns.db.routeVersion,
+                                                               "currentStep": ns.db.currentStep,
+                                                               "routeTestMode": ns.db.routeTestMode}, completed=quests)
+                self.assertEqual(resumed.db.routeTestMode, "b")
+                self.assertEqual(resumed.getCurrentStep(), index)
+                self.assertEqual(resumed.steps[index].regionalUntil, target)
+                resumed_lua.globals().SlashCmdList.LEVELINGGUIDE("trace start")
+                resumed_lua.globals().TEST_LEVEL = target
+                resumed_lua.globals().Fire("PLAYER_LEVEL_UP", target)
+                self.assertEqual(resumed.steps[resumed.getCurrentStep()].id, rejoin)
+                self.assertIn(f"REGIONAL_REJOIN | b L{level} {branch_id} - | from={branch_id} to={rejoin}",
+                              resumed.playTrace.export(resumed.playTrace))
+                if faction == "Horde":
+                    self.assertTrue(resumed.db.deferred.sfk)
+                    frames = resumed_lua.globals().frames
+                    frames.LevelingGuideRevisitButton.OnClick()
+                    self.assertEqual(resumed.steps[resumed.getCurrentStep()].id, "sfk")
+                    resumed_lua.globals().SlashCmdList.LEVELINGGUIDE("mode a")
+                    frames.LevelingGuideNextButton.OnClick()
+                    self.assertEqual(resumed.steps[resumed.getCurrentStep()].id, rejoin)
+
+    def test_playtest_trace_records_game_events_and_exports_without_duplicates(self):
+        lua, ns = new_addon(use_actual_route=True, race=96, level=19)
+        lua.execute('''
+            traceClock, progress, xp = 100, 0, 15
+            function GetTime() return traceClock end
+            function UnitXP() return xp end
+            function UnitXPMax() return 1000 end
+            C_Map = {
+                GetBestMapForUnit=function() return 1413 end,
+                GetPlayerMapPosition=function() return {GetXY=function() return .50,.32 end} end,
+            }
+            C_QuestLog = {
+                GetNumQuestLogEntries=function() return accepted and 1 or 0 end,
+                GetInfo=function() return {questID=865,title="Raptor Horns",isComplete=progress==2} end,
+                GetQuestObjectives=function() return {{text=progress.."/2 Raptor Horns",finished=progress==2}} end,
+            }
+            Fire("QUEST_LOG_UPDATE")
+        ''')
+        self.assertEqual(ns.db.playTrace.seq, 0)
+        command = lua.globals().SlashCmdList.LEVELINGGUIDE
+        command("trace start")
+        lua.execute('accepted=true; Fire("QUEST_LOG_UPDATE"); progress=1; Fire("QUEST_LOG_UPDATE")')
+        before = ns.db.playTrace.seq
+        lua.globals().Fire("QUEST_LOG_UPDATE")
+        self.assertEqual(ns.db.playTrace.seq, before)
+        lua.execute('''
+            progress=2; Fire("QUEST_LOG_UPDATE")
+            traceClock=107; Fire("QUEST_TURNED_IN",865,3100)
+            xp=415; Fire("PLAYER_XP_UPDATE", "player")
+            accepted=false; Fire("QUEST_LOG_UPDATE")
+        ''')
+        command("mode a")
+        command("trace note Case Sensitive | Test")
+        command("trace stop")
+        export = ns.playTrace.export(ns.playTrace)
+        for expected in ("QUEST_LOG_ADD", "quest=865 objective 1/2", "quest=865 turnin", "+00:00:07 | QUEST_TURNED_IN",
+                         "quest=865 rewardXP=3100", "xp=415/1000", "QUEST_LOG_REMOVE", "current -> a",
+                         "Case Sensitive   Test", "SESSION_END"):
+            self.assertIn(expected, export)
+        self.assertIn("1413@50.0,32.0", export)
+        before = ns.db.playTrace.seq
+        lua.globals().Fire("QUEST_TURNED_IN", 865, 3100)
+        self.assertEqual(ns.db.playTrace.seq, before)
+        command("trace show")
+        self.assertTrue(lua.globals().frames.LevelingGuideTrace.shown)
+
+    def test_playtest_trace_retains_recent_history_when_reloaded(self):
+        lua, ns = new_addon()
+        ns.playTrace.setEnabled(ns.playTrace, True)
+        for index in range(1205):
+            ns.playTrace.record(ns.playTrace, "NOTE", f"sample={index}")
+        restored = ns.attachPlayTrace(ns.db, "LevelingGuide", 2, "Horde")
+        lines = restored.export(restored).splitlines()
+        self.assertEqual(len(lines), 1201)
+        self.assertIn("events 8-1207", lines[0])
+        self.assertNotIn("sample=0", "\n".join(lines))
+        self.assertIn("sample=1204", lines[-2])
+        self.assertIn("reload/login", lines[-1])
+
+    def test_quick_notes_log_when_trace_is_stopped_and_confirm_success(self):
+        lua, ns = new_addon(use_actual_route=True, race=96, level=19)
+        lua.execute('''
+            function GetServerTime() return 1796500000 end
+            confirmationTimers = {}
+            C_Timer = {After=function(delay, callback) confirmationTimers[#confirmationTimers+1]=callback end}
+        ''')
+        frames = lua.globals().frames
+        note_button = frames.LevelingGuideNoteButton
+        self.assertEqual(note_button.text, "Note")
+        note_button.OnClick()
+        editor = frames.LevelingGuideNoteInput
+        self.assertTrue(editor.focused)
+        editor.OnEnterPressed()
+        self.assertTrue(frames.LevelingGuideNote.shown)
+        self.assertEqual(ns.db.playTrace.seq, 0)
+        editor.SetText(editor, "Arrow pointed back to an old camp")
+        editor.OnEnterPressed()
+        self.assertFalse(frames.LevelingGuideNote.shown)
+        self.assertFalse(editor.focused)
+        self.assertEqual(note_button.text, "Logged")
+        self.assertIn("Note logged (#1)", lua.globals().lastMessage)
+        export = ns.playTrace.export(ns.playTrace)
+        self.assertIn("@1796500000 | NOTE | current L19", export)
+        self.assertIn("Arrow pointed back to an old camp", export)
+        self.assertFalse(ns.playTrace.enabled(ns.playTrace))
+        lua.globals().SlashCmdList.LEVELINGGUIDENOTE("Another note")
+        self.assertIn("Note logged (#2)", lua.globals().lastMessage)
+        lua.globals().confirmationTimers[1]()
+        self.assertEqual(note_button.text, "Logged")
+        lua.globals().confirmationTimers[2]()
+        self.assertEqual(note_button.text, "Note")
+        lua.globals().SlashCmdList.LEVELINGGUIDENOTE("")
+        self.assertTrue(frames.LevelingGuideNote.shown)
+        self.assertEqual(editor.text, "")
+        editor.OnEscapePressed()
+        self.assertFalse(frames.LevelingGuideNote.shown)
+        self.assertEqual(ns.db.playTrace.seq, 2)
+
     def test_live_objective_evidence_uses_full_log_and_rejects_stale_turnin_pin(self):
         lua, ns = new_addon(use_actual_route=True, level=58)
         lua.globals().guide = ns
@@ -534,6 +1525,32 @@ class AddonTests(unittest.TestCase):
                 self.assertEqual([action.quest.id for action in result.values()], [900001, 92171])
                 self.assertLessEqual(requests, 24)
 
+    def test_pickup_route_marks_only_collection_work_near_the_walk(self):
+        lua, ns = new_addon(use_actual_route=True)
+        lua.globals().guide = ns
+        result = lua.execute("""
+            local function action(id, status, point, multiCount)
+                return {key=tostring(id), quest={id=id}, status=status, point=point,
+                    points={point}, multiCount=multiCount, trackable=true}
+            end
+            guide.routes.toWorld = function(map,x,y) return 0,x*100,y*100 end
+            local start = {1413,.50,.50}
+            local pickup = action(1,"pickup",{1413,.54,.50})
+            local collection = action(2,"objective",{1413,.52,.505},true)
+            local distant = action(3,"objective",{1413,.52,.60},true)
+            local result
+            guide.questLoop(start, pickup, {pickup,collection,distant}, function(a,b,ready)
+                local _,ax,ay = guide.routes.toWorld(a[1],a[2]*100,a[3]*100)
+                local _,bx,by = guide.routes.toWorld(b[1],b[2]*100,b[3]*100)
+                local length = math.sqrt((ax-bx)^2+(ay-by)^2)
+                ready({pts={{X=ax,Y=ay},{X=bx,Y=by}},yards=length,cost=length,tier=0})
+            end, function(plan) result = plan end, true)
+            return result
+        """)
+        self.assertEqual(result[1].quest.id, 1)
+        self.assertTrue(result.alongside["2"])
+        self.assertIsNone(result.alongside["3"])
+
     def test_walk_aim_looks_ahead_only_at_gentle_bends(self):
         lua, ns = new_addon(use_actual_route=True)
         points = lua.eval("{{X=0,Y=0},{X=40,Y=0},{X=80,Y=10}}")
@@ -588,6 +1605,14 @@ class AddonTests(unittest.TestCase):
         self.assertEqual(ns.walkProgress(points, 2, 106, 4, 0)[0], 2)
         points[3].link = True
         self.assertEqual(ns.walkProgress(points, 2, 106, 4, 95)[0], 2)
+
+    def test_walk_progress_rejoins_after_wide_turn_with_small_position_updates(self):
+        lua, ns = new_addon(use_actual_route=True)
+        points = lua.eval("{{X=0,Y=0},{X=50,Y=0},{X=50,Y=55},{X=110,Y=55},{X=170,Y=55}}")
+        self.assertEqual(ns.walkProgress(points, 2, 83, 56, 1, 82, 56), (4, 1))
+        self.assertEqual(ns.walkProgress(points, 2, 83, 56, 1, 84, 56)[0], 2)
+        points[3].link = True
+        self.assertEqual(ns.walkProgress(points, 2, 83, 56, 1, 82, 56)[0], 2)
 
     def test_mounted_steering_uses_forward_lead_and_detects_crossed_turn(self):
         lua, ns = new_addon(use_actual_route=True)
@@ -927,7 +1952,7 @@ class AddonTests(unittest.TestCase):
             })
             function GetUnitSpeed() return restrictedSpeed end
             function issecretvalue(value) return value == restrictedSpeed end
-            local map, x, y = 1437, .095, .597
+            local map, x, y = 1437, .12, .617
             local goal = {1445,.62,.38}
             local action = {key="boat-test", quest={id=111111,title="Across the sea"},
                 status="turnin", point=goal, points={goal}}
@@ -951,14 +1976,31 @@ class AddonTests(unittest.TestCase):
                 assert(request.walkSpeed == 7)
                 local result = {status="ready", seconds=400, legs={}}
                 if request.origin[1] == 1437 then
-                    result.legs[1]={mode="boat",from={1437,.095,.597},to={1445,.55,.34},name="Theramore boat"}
+                    local origin, junction, dock = {1437,.12,.617}, {1437,.11,.607}, {1437,.095,.597}
+                    local function approach(from,to)
+                        local path
+                        guide.routes.find(from[1],from[2]*100,from[3]*100,to[1],to[2]*100,to[3]*100,
+                            {callback=function(result) path=result end})
+                        return {mode="walk",from=from,to=to,path=path}
+                    end
+                    result.legs = {approach(origin,junction), approach(junction,dock),
+                        {mode="boat",from=dock,to={1445,.55,.34},name="Theramore boat"}}
                 end
                 done(result)
                 return {result=result,cancel=function() end}
             end
+            function reachJunction() x,y = .11,.607; Fire("ZONE_CHANGED_NEW_AREA") end
+            function reachDock() x,y = .095,.597; Fire("ZONE_CHANGED_NEW_AREA") end
             function land() map,x,y = 1445,.55,.34; Fire("ZONE_CHANGED_NEW_AREA") end
             Fire("QUEST_LOG_UPDATE")
         """)
+        pin = lua.globals().frames.LevelingGuidePinButton
+        pin.OnClick(pin)
+        self.assertIn("(11.0, 60.7)", lua.globals().lastMessage)
+        lua.globals().reachJunction()
+        pin.OnClick(pin)
+        self.assertIn("(9.5, 59.7)", lua.globals().lastMessage)
+        lua.globals().reachDock()
         self.assertEqual(ns.ui.navigationDistance.text, "Take Theramore boat")
         self.assertIn("Across the sea", ns.ui.detail.text)
         lua.globals().land()
